@@ -27,3 +27,6 @@ Release builds are signed with your own debug key, so keep `~/.android/debug.key
 
 ## Credits
 Sonarr, Radarr, qBittorrent, Plex2Jellyfin and TMDB names and logos belong to their projects. This product uses the TMDB API but is not endorsed or certified by TMDB. Fonts: see [FONT-LICENSES.txt](FONT-LICENSES.txt).
+
+## Licence
+GPL-3.0, see [LICENSE](LICENSE). The logos and fonts named above keep their own terms.
