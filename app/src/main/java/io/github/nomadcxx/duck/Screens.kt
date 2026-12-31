@@ -95,6 +95,8 @@ fun DuckApp(m: DuckModel) {
     var editing by rememberSaveable { mutableStateOf<Kind?>(null) }
     var over by remember { mutableStateOf<Over?>(null) }
     var homeKind by rememberSaveable { mutableStateOf<Kind?>(null) }
+    var homeBooks by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(m.abook) { if (m.abook?.configured != true) homeBooks = false }
     var libraryTab by rememberSaveable { mutableStateOf("") }
     var usenetSection by rememberSaveable { mutableStateOf(USENET_QUEUE) }
     val order = remember(m.layout.tabs) {
@@ -150,9 +152,13 @@ fun DuckApp(m: DuckModel) {
                 } else if (dest.libraryTab == COMING && !m.has(Kind.Sonarr) && !m.has(Kind.Radarr)) {
                     go(Tab.Services)
                     m.notice = Notice("Connect Sonarr or Radarr in Services first.")
+                } else if (dest.homeAudiobooks && m.abook?.configured != true) {
+                    go(Tab.Services)
+                    m.notice = Notice("Connect abook.link in Services first.")
                 } else {
                     if (dest.usenetSection.isNotEmpty()) usenetSection = dest.usenetSection
                     if (dest.libraryTab.isNotEmpty()) libraryTab = dest.libraryTab
+                    if (dest.tab == Tab.Home) homeBooks = dest.homeAudiobooks
                     go(dest.tab)
                 }
             }
@@ -227,6 +233,7 @@ fun DuckApp(m: DuckModel) {
                 Place.Order -> OrderPage(m)
                 Place.Torrents -> TorrentsPage(m) { over = it }
                 Place.Plex -> PlexPage(m)
+                is Place.Audiobook -> key(place) { AudiobookPage(m, place.entry) { m.clearStack(); go(Tab.Usenet) } }
                 null -> {
                     HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = m.layout.swipe, key = { order[it] }) { index ->
                         val tab = order[index]
@@ -259,7 +266,7 @@ fun DuckApp(m: DuckModel) {
                             if (tab == Tab.Torrents) Offline(m, Kind.QBittorrent) { editing = Kind.QBittorrent }
                             tabs.SaveableStateProvider(tab) {
                                 when (tab) {
-                                    Tab.Home -> Home(m, homeKind, { homeKind = it }, { over = Over.HomeRows }, ::go)
+                                    Tab.Home -> Home(m, homeKind, homeBooks, { homeKind = it; homeBooks = false }, { homeBooks = true }, { over = Over.HomeRows }, ::go)
                                     Tab.Usenet -> UsenetTab(m, usenetSection, { usenetSection = it }, { editing = Kind.NZBduck }) { over = it }
                                     Tab.Torrents -> TorrentsTab(m, { editing = Kind.QBittorrent }) { over = it }
                                     Tab.Library -> Library(m, managers, libraryTab, { libraryTab = it }, { editing = it }) { over = it }

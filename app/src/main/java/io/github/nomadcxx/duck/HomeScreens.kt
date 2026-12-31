@@ -49,8 +49,21 @@ fun DuckModel.homeRows(): List<String> {
 
 /** The front page: what is trending, coming up, newly added, and what to add next. */
 @Composable
-fun Home(m: DuckModel, kind: Kind?, choose: (Kind?) -> Unit, edit: () -> Unit, toTab: (Tab) -> Unit) {
+fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> Unit, chooseBooks: () -> Unit = {}, edit: () -> Unit, toTab: (Tab) -> Unit) {
     val p = LocalPalette.current
+    val hasBooks = m.abook?.configured == true
+    if (books && hasBooks) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp)) {
+                listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
+                    HomeFilterPill(name, false, Modifier.weight(1f)) { choose(k) }
+                }
+                HomeFilterPill("Books", true, Modifier.weight(1f), chooseBooks)
+            }
+            AudiobooksFeed(m)
+        }
+        return
+    }
     LaunchedEffect(m.links.keys.toSet(), m.tmdb) { m.readHome() }
     val source = m.tmdb
     val menu = load(source, kind) { if (kind == null) null else source?.let { it.genres(kind) to it.providers(kind) } }
@@ -62,6 +75,7 @@ fun Home(m: DuckModel, kind: Kind?, choose: (Kind?) -> Unit, edit: () -> Unit, t
                 listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
                     HomeFilterPill(name, k == kind, Modifier.weight(1f)) { choose(k) }
                 }
+                if (hasBooks) HomeFilterPill("Books", false, Modifier.weight(1f), chooseBooks)
             }
         }
         val h = m.home

@@ -26,10 +26,62 @@ jobs:
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: 'platform-tools platforms;android-37.1 build-tools;37.0.0'
+      - name: Decode signing keystore (optional)
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${SIGNING_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "DUCK_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          fi
       - name: Test, lint and build
-        run: ./gradlew --console=plain -PunsignedRelease :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+        env:
+          DUCK_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          DUCK_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          DUCK_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -n "${DUCK_KEYSTORE_PATH:-}" ]; then
+            ./gradlew --console=plain :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+          else
+            ./gradlew --console=plain -PunsignedRelease :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+          fi
+      - name: Package release assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk "dist/DUCK-${TAG}.apk"
+          else
+            cp app/build/outputs/apk/release/app-release-unsigned.apk "dist/DUCK-${TAG}-unsigned.apk"
+          fi
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: DUCK-unsigned
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          name: DUCK-apk
+          path: dist/
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DUCK-apk
+          path: dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$REPO" --title "DUCK $TAG" --generate-notes
+          fi

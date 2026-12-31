@@ -56,6 +56,7 @@ sealed interface Place {
     data object Order : Place
     data object Torrents : Place
     data object Plex : Place
+    data class Audiobook(val entry: AbookEntry) : Place
 }
 
 /** How one connected service is doing. */
@@ -112,6 +113,83 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     init { Kind.entries.forEach { k -> store.load(k)?.let { apis[k] = Api(it, k); links[k] = Link(it) } } }
 
     var tmdb by mutableStateOf(store.tmdb?.let { Tmdb(it) }); private set
+    var abook by mutableStateOf(store.abook); private set
+    private var abookClient: AbookClient? = store.abook?.takeIf { it.configured }?.let { runCatching { AbookClient(it.endpoint, it.apiKey) }.getOrNull() }
+    private var nzbResolver: NzbResolver? = store.abook?.takeIf { it.configured }?.let { makeResolver(it) }
+    val abookBoards = mutableStateMapOf<AbookBoard, List<AbookEntry>>()
+    val abookCursors = mutableStateMapOf<AbookBoard, String?>()
+    val abookDetails = mutableStateMapOf<String, AbookEntry>()
+    private fun makeResolver(c: AbookConfig): NzbResolver {
+        val king = if (c.hasNzbKing) runCatching { NzbKingClient(username = c.nzbKingUser.trim(), password = c.nzbKingPass) }.getOrNull() else null
+        val easy = if (c.hasEasyNews) runCatching { EasyNewsClient(username = c.easyNewsUser.trim(), password = c.easyNewsPass) }.getOrNull() else null
+        return NzbResolver(king = king, easy = easy)
+    }
+    suspend fun saveAbook(cfg: AbookConfig?): String? {
+        if (cfg == null) {
+            store.abook = null; abook = null; abookClient = null; nzbResolver = null
+            abookBoards.clear(); abookCursors.clear(); abookDetails.clear()
+            return null
+        }
+        val clean = cfg.copy(
+            endpoint = cfg.endpoint.trim().ifEmpty { "https://abook.link/" },
+            apiKey = cfg.apiKey.trim(),
+            category = cfg.category.trim().ifEmpty { "audio" },
+            nzbKingUser = cfg.nzbKingUser.trim(),
+            easyNewsUser = cfg.easyNewsUser.trim(),
+        )
+        val client = try { AbookClient(clean.endpoint, clean.apiKey) } catch (e: Refused) { return e.message }
+        attempt { client.check() }?.let { return it }
+        if (clean.hasNzbKing) {
+            val king = try { NzbKingClient(username = clean.nzbKingUser, password = clean.nzbKingPass) } catch (e: IllegalArgumentException) { return e.message }
+            attempt { king.check() }?.let { return it }
+        }
+        if (clean.hasEasyNews) {
+            val easy = try { EasyNewsClient(username = clean.easyNewsUser, password = clean.easyNewsPass) } catch (e: IllegalArgumentException) { return e.message }
+            attempt { easy.check() }?.let { return it }
+        }
+        store.abook = clean; abook = clean; abookClient = client; nzbResolver = makeResolver(clean)
+        abookBoards.clear(); abookCursors.clear(); abookDetails.clear()
+        return null
+    }
+    suspend fun loadAbookBoard(board: AbookBoard, more: Boolean = false): List<AbookEntry> {
+        val client = abookClient ?: throw Unreachable("Connect abook.link in Services first.")
+        val cursor = if (more) abookCursors[board].orEmpty() else ""
+        val page = client.latest(board, cursor)
+        val merged = if (more) (abookBoards[board].orEmpty() + page.items).distinctBy { it.id } else page.items
+        abookBoards[board] = merged
+        abookCursors[board] = page.nextBefore
+        return merged
+    }
+    suspend fun searchAbooks(query: String): List<AbookEntry> =
+        (abookClient ?: throw Unreachable("Connect abook.link in Services first.")).search(query)
+    suspend fun loadAbookDetails(entry: AbookEntry): AbookEntry {
+        abookDetails[entry.id]?.let { return it }
+        val client = abookClient ?: throw Unreachable("Connect abook.link in Services first.")
+        return client.details(entry).also { abookDetails[entry.id] = it }
+    }
+    suspend fun grabAudiobook(entry: AbookEntry, category: String, onStep: (GrabStep) -> Unit): Result<String> {
+        val client = abookClient ?: return Result.failure(Unreachable("Connect abook.link in Services first."))
+        val resolver = nzbResolver ?: return Result.failure(Unreachable("Connect abook.link in Services first."))
+        val nzbApi = api(Kind.NZBduck) ?: return Result.failure(Unreachable("Connect NZBduck in Services to download audiobooks."))
+        return try {
+            onStep(GrabStep("unlock", "Unlocking on abook.link…", GrabState.Running))
+            val unlocked = client.unlock(entry.id)
+            onStep(GrabStep("unlock", "Unlocked on abook.link", GrabState.Done))
+            val nzbBytes = resolver.find(unlocked.searchString, onStep)
+            onStep(GrabStep("send", "Sending to NZBduck…", GrabState.Running))
+            val jobTitle = abookJobName(entry.title, "abooklink-${entry.id}")
+            val cat = category.trim().ifEmpty { abook?.category ?: "audio" }
+            nzbApi.addNzb("$jobTitle.nzb", nzbBytes, jobTitle, unlocked.password, cat, priority = null)
+            onStep(GrabStep("send", "Sent to NZBduck ($cat)", GrabState.Done))
+            ticks[Kind.NZBduck] = 0
+            viewModelScope.launch { poll(Kind.NZBduck) }
+            Result.success("Sent $jobTitle to NZBduck")
+        } catch (e: Refused) {
+            Result.failure(e)
+        } catch (e: Unreachable) {
+            Result.failure(e)
+        }
+    }
 
     /** Checks a TMDB key by using it, and saves it only if that works. Null removes it. */
     suspend fun useTmdb(key: String?): String? {
@@ -510,7 +588,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
 
     /** Writes a locked backup where the person chose. */
     fun backup(to: Uri, password: String) = viewModelScope.launch {
-        val b = Backup(links.mapValues { it.value.connection }, store.tmdb, theme, firstTab, hidden, layout, widgets, archived)
+        val b = Backup(links.mapValues { it.value.connection }, store.tmdb, theme, firstTab, hidden, layout, widgets, archived, store.abook)
         val ok = withContext(Dispatchers.IO) { runCatching { getApplication<Application>().contentResolver.openOutputStream(to, "wt")!!.use { it.write(b.lock(password)) } }.isSuccess }
         notice = Notice(if (ok) "Backup saved" else "The backup could not be written there.")
     }
@@ -525,6 +603,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         } catch (_: SecurityException) { notice = Notice("That file could not be read."); return@launch }
         b.services.forEach { (k, c) -> forget(k); store.save(k, c); apis[k] = Api(c, k); links[k] = Link(c); viewModelScope.launch { poll(k) } }
         b.tmdb?.let { store.tmdb = it; tmdb = Tmdb(it) }
+        b.abook?.takeIf { it.configured }?.let { store.abook = it; abook = it; abookClient = runCatching { AbookClient(it.endpoint, it.apiKey) }.getOrNull(); nzbResolver = makeResolver(it) }
         useTheme(b.theme); startOn(b.firstTab); store.hidden = b.hidden; hidden = b.hidden
         arrange(b.layout)
         useWidgets(b.widgets)

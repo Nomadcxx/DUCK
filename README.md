@@ -6,11 +6,11 @@
   <p>
     <img src="https://img.shields.io/badge/Android-13%2B-14171C?style=for-the-badge&logo=android&logoColor=FFD21F" alt="Android 13+">
     <img src="https://img.shields.io/badge/Kotlin-Material%203-14171C?style=for-the-badge&logo=kotlin&logoColor=F97316" alt="Kotlin and Material 3">
-    <img src="https://img.shields.io/badge/Usenet%20%C2%B7%20Torrents%20%C2%B7%20Arr-F97316?style=for-the-badge" alt="Usenet, Torrents and Arr">
+    <img src="https://img.shields.io/badge/Usenet%20%C2%B7%20Torrents%20%C2%B7%20Arr%20%C2%B7%20Books-F97316?style=for-the-badge" alt="Usenet, Torrents, Arr and Audiobooks">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFD21F?style=for-the-badge" alt="GPL-3.0"></a>
   </p>
-  <p>Manage shows, movies and downloads on Android 13 or newer with a clean Material 3 remote.<br>
-  Connect <a href="https://github.com/Nomadcxx/NZBduck">NZBduck</a>, Sonarr, Radarr, qBittorrent and Plex2Jellyfin in any combination.</p>
+  <p>Manage shows, movies, audiobooks and downloads on Android 13 or newer with a clean Material 3 remote.<br>
+  Connect <a href="https://github.com/Nomadcxx/NZBduck">NZBduck</a>, Sonarr, Radarr, qBittorrent, Plex2Jellyfin and abook.link in any combination.</p>
 </div>
 
 <p align="center">
@@ -41,6 +41,7 @@
 | **qBittorrent** | **Torrents** | Dedicated tab with download/upload speeds, alternative speed limits toggle, state filters (`Downloading`, `Seeding`, `Finished`, `Paused`, `Broken`), category & tag pills, sorting, multi-select batch actions and torrent history. |
 | **Sonarr** | **Home**, **Library** | Add shows by title or `tvdb:ID`, browse your library, view **Coming up** as a list or month calendar, review **On the way**, **Wanted** and **History**, toggle monitoring, pick releases manually and run manual imports. |
 | **Radarr** | **Home**, **Library** | Add movies by title or `tmdb:ID`, pick quality profiles, root folders, availability and tags, browse **Collections**, **Coming up**, **Wanted** and **History**, pick releases and import files by hand. |
+| **abook.link** | **Home → Books**, **Services** | Native zero-daemon audiobook browser across all 9 major release boards, catalogue search, cover/narrator/format/duration details, one-tap unlock and automatic NZB resolution (`NZBKing` → `NZBIndex` → `EasyNews` → `Binsearch`) straight into NZBduck with the archive password and category (`audio`). |
 | **Plex2Jellyfin** | **Services** | Inspect daemon status, deferred files, housekeeping tasks and file traces directly from DUCK. |
 
 ```mermaid
@@ -49,12 +50,16 @@ flowchart LR
   duck -->|Home / Away HTTPS| qb["qBittorrent<br/>Torrents & Speed Limits"]
   duck -->|Home / Away HTTPS| arr["Sonarr & Radarr<br/>Library · Calendar · Add"]
   duck -->|Home / Away HTTPS| p2j["Plex2Jellyfin<br/>Daemon & Housekeeping"]
+  duck -.->|Bearer API key| abook["abook.link<br/>9 Release Boards & Unlock"]
+  abook -.->|Search string| idx["NZBKing · NZBIndex<br/>EasyNews · Binsearch"]
+  idx -.->|Validated NZB + password| nzb
   duck -.->|Optional key| disc["TMDB & TVmaze<br/>Discovery & Cast"]
 ```
 
 ## Highlights
 
-- **Content-first Home & Discovery**: Switch between **For you**, **Movies** and **Shows** to browse the trending carousel, **Coming up**, **Just added** and recommendations. Works out of the box with Radarr and TVmaze, or add a free TMDB key in **Services** for genres, streaming providers, cast and similar titles. Open **Customise Home** to reorder or hide rows or enable compact posters.
+- **Content-first Home & Discovery**: Switch between **For you**, **Movies**, **Shows** and (when configured) **Books** to browse the trending carousel, **Coming up**, **Just added**, recommendations and audiobook release boards. Works out of the box with Radarr and TVmaze, or add a free TMDB key in **Services** for genres, streaming providers, cast and similar titles. Open **Customise Home** to reorder or hide rows or enable compact posters.
+- **Native Audiobooks (`abook.link`)**: Enter a `"Look up and unlock"` `abook.link` developer key under **Services → Audiobooks** — no companion daemon needed. Browse latest releases across `Sci-Fi`, `Fiction`, `History`, `Action & Adventure`, `Lectures`, `Science`, `Post-Apocalyptic`, `Politics` and `Philosophy`, search across boards, inspect full metadata and cover art, and unlock straight into NZBduck via NZBIndex and Binsearch out of the box (plus optional NZBKing and EasyNews logins for deeper retention).
 - **Five first-class tabs**: `Home`, `Usenet`, `Torrents`, `Library` and `Services` — no side drawer. Open **Services → Navigation** to reorder tabs, choose your starting tab or toggle horizontal swipe navigation.
 - **Share & offline outbox**: Share `.nzb` files, `.torrent` files, links or magnets directly to DUCK. If a downloader is unreachable, DUCK queues them safely in an offline outbox until it answers again.
 - **Thoughtful library controls**: Search for missing episodes one show at a time (never flooding indexers), pick individual releases sorted by custom format score or rejection count, and handle manual imports without leaving your phone.
@@ -77,6 +82,7 @@ Open **Services → Notifications** for opt-in background checks via Android's `
 | Link | Destination |
 | --- | --- |
 | `duck://home` | Home dashboard |
+| `duck://audiobooks` / `duck://books` | Home → Books (`abook.link` boards) |
 | `duck://usenet` / `duck://now` | Usenet queue (NZBduck) |
 | `duck://torrents` | Torrents workspace (qBittorrent) |
 | `duck://library` | Library tab |
@@ -94,16 +100,16 @@ Open **Services → Notifications** for opt-in background checks via Android's `
 | Area | Guarantee |
 | --- | --- |
 | Home & away routing | Set a local address, an away address or both. DUCK tries local first, requires HTTPS away from home, disables redirects so credentials never leak across hosts, and sends custom headers (e.g. Cloudflare Access) to the away route only. |
-| Credential storage | API keys, passwords, custom headers and TMDB keys are encrypted at rest with Android Keystore (`AES-256-GCM`). |
-| Encrypted backups | Save and restore password-protected `.duckbackup` files (`PBKDF2-HMAC-SHA256`, 600,000 rounds + `AES-256-GCM`) covering services, layout, widgets and archived history. Notifications stay opt-in per device. |
+| Credential storage | Server keys, logins, custom headers, TMDB tokens, `abook.link` keys and optional NZBKing/EasyNews logins are encrypted at rest with Android Keystore (`AES-256-GCM`). |
+| Encrypted backups | Save and restore password-protected `.duckbackup` files (`PBKDF2-HMAC-SHA256`, 600,000 rounds + `AES-256-GCM`) covering services, `abook.link`/indexer config, layout, widgets and archived history. Notifications stay opt-in per device. |
 | Privacy & Lock DUCK | Optional biometric/device lock hides in-app screens, redacts home screen widget titles and posters, and keeps lock-screen alerts generic. |
-| Safe writes | State-changing requests run once on a fresh connection with `503` auto-retry disabled so a dropped reply never submits duplicate adds or deletes. |
+| Safe writes & NZB checks | State-changing requests run once on a fresh connection with `503` auto-retry disabled so dropped replies never duplicate adds or unlocks. Resolved NZBs are XXE-checked, structure-validated and normalised to UTF-8 before being sent to NZBduck. |
 
 ## Installation
 
 ### A · Release APK (recommended)
 
-Download the latest APK from the [GitHub Releases](https://github.com/Nomadcxx/DUCK/releases) page (or a workflow build from the Actions tab) on Android 13 or newer. Open **Services** to connect your servers, or tap **Restore a backup** to import an existing `.duckbackup`.
+Download the latest APK from the [GitHub Releases](https://github.com/Nomadcxx/DUCK/releases) page (every `v*` tag automatically builds and attaches a release APK + `SHA256SUMS.txt` via GitHub Actions) on Android 13 or newer. Open **Services** to connect your servers, or tap **Restore a backup** to import an existing `.duckbackup`.
 
 <details>
 <summary><strong>B · Build from source</strong></summary>
@@ -125,7 +131,7 @@ The built APK lands in `app/build/outputs/apk/release/`. Local release builds si
 
 ## Credits
 
-Sonarr, Radarr, qBittorrent, Plex2Jellyfin and TMDB names and logos belong to their respective projects. This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming availability comes from JustWatch. See [FONT-LICENSES.txt](FONT-LICENSES.txt) for bundled font licences.
+Sonarr, Radarr, qBittorrent, Plex2Jellyfin, abook.link and TMDB names and logos belong to their respective projects. This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming availability comes from JustWatch. See [FONT-LICENSES.txt](FONT-LICENSES.txt) for bundled font licences.
 
 ## Licence
 

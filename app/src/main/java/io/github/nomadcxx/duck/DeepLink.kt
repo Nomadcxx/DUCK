@@ -4,7 +4,7 @@ import java.net.URI
 
 /** Navigation-only targets opened from duck:// links, widgets and notifications. */
 sealed interface DeepLink {
-    data class OpenTab(val tab: Tab, val libraryTab: String = "", val usenetSection: String = "") : DeepLink
+    data class OpenTab(val tab: Tab, val libraryTab: String = "", val usenetSection: String = "", val homeAudiobooks: Boolean = false) : DeepLink
     data class OpenTitle(val kind: Kind, val id: Long) : DeepLink
     data class OpenAdd(val kind: Kind) : DeepLink
 }
@@ -25,6 +25,7 @@ fun parseDeepLink(raw: String?): DeepLink? {
     return when (segments.size) {
         0 -> when (host) {
             "home" -> DeepLink.OpenTab(Tab.Home)
+            "audiobooks", "books" -> DeepLink.OpenTab(Tab.Home, homeAudiobooks = true)
             "now" -> DeepLink.OpenTab(Tab.Usenet)
             "usenet" -> DeepLink.OpenTab(Tab.Usenet, usenetSection = USENET_QUEUE)
             "activity" -> DeepLink.OpenTab(Tab.Usenet, usenetSection = USENET_HISTORY)

@@ -12,18 +12,31 @@ android {
         applicationId = "io.github.nomadcxx.duck"
         minSdk = 33
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
         // -PtestApp builds a second app beside the real one, for trying things on throwaway servers.
         if (project.hasProperty("testApp")) applicationIdSuffix = ".test"
+    }
+    signingConfigs {
+        val ksPath = System.getenv("DUCK_KEYSTORE_PATH")
+        if (!ksPath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("DUCK_STORE_PASSWORD")
+                keyAlias = System.getenv("DUCK_KEY_ALIAS")
+                keyPassword = System.getenv("DUCK_KEY_PASSWORD")
+            }
+        }
     }
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-            // The builder's own debug key, so a new build installs over the old one. A store release would need its own.
-            if (!project.hasProperty("unsignedRelease")) signingConfig = signingConfigs.getByName("debug")
+            // Prefer CI release keystore when provided; otherwise local debug key so updates install cleanly unless -PunsignedRelease is set.
+            val envRelease = signingConfigs.findByName("release")
+            if (envRelease != null) signingConfig = envRelease
+            else if (!project.hasProperty("unsignedRelease")) signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {

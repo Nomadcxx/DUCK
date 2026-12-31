@@ -81,6 +81,7 @@ fun Services(m: DuckModel, onEdit: (Kind) -> Unit, onTorrents: () -> Unit, show:
             }
         }
         TmdbCard(m)
+        AbookCard(m)
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(12.dp, 4.dp, 12.dp, 18.dp)) {
             Picks("Theme", listOf("system" to "Like the phone", "dark" to "Dark", "light" to "Light"), m.theme) { m.useTheme(it) }
             Spacer(Modifier.height(10.dp))

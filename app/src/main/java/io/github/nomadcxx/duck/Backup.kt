@@ -20,6 +20,7 @@ data class Backup(
     val layout: LayoutPrefs = LayoutPrefs(),
     val widgets: WidgetPrefs = WidgetPrefs(),
     val archived: Set<String> = emptySet(),
+    val abook: AbookConfig? = null,
 )
 
 @Serializable

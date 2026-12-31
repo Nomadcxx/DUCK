@@ -51,6 +51,19 @@ class Store(context: Context) {
         get() = prefs.getString("tmdb", null)?.let { try { open(it) } catch (_: GeneralSecurityException) { null } }
         set(v) = prefs.edit { putString("tmdb", v?.let { seal(it) }) }
 
+    /** Encrypted abook.link + NZB indexer settings, or null. */
+    var abook: AbookConfig?
+        get() = prefs.getString("abook", null)?.let { raw ->
+            try {
+                json.decodeFromString<AbookConfig>(open(raw))
+            } catch (_: Exception) {
+                null
+            }
+        }
+        set(v) = prefs.edit {
+            if (v == null) remove("abook") else putString("abook", seal(json.encodeToString(v)))
+        }
+
     var theme: String
         get() = prefs.getString("theme", "system")!!
         set(v) = prefs.edit { putString("theme", v) }
