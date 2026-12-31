@@ -22,12 +22,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import java.io.IOException
 
 const val ALERT_JOB_ID = 4101
 const val CHANNEL_DOWNLOADS = "duck_downloads"
 const val CHANNEL_ATTENTION = "duck_attention"
 private const val NOTIFY_DOWNLOADS_ID = 4201
 private const val NOTIFY_ATTENTION_ID = 4202
+private const val QBT_ALERT_LIMIT = 100
 
 @Serializable
 data class NotifyPrefs(
@@ -109,7 +112,7 @@ fun arrAlerts(kind: Kind, queue: List<ArrQueueItem>, prefs: NotifyPrefs, locked:
             title = if (locked) "${kind.label} needs attention" else "${ReleaseName.parse(i.title).title} is stuck",
             body = if (locked) "An arrival could not be imported." else i.why.ifBlank { "${kind.label} could not import it." },
             publicBody = "${kind.label} needs attention",
-            link = "duck://now",
+            link = "duck://arriving",
         )
     }
 }
@@ -186,6 +189,13 @@ fun ensureAlertChannels(context: Context) {
     ))
 }
 
+/** Removes any visible DUCK notifications (for example when enabling screen lock). */
+fun cancelAllAlerts(context: Context) {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return
+    manager.cancel(NOTIFY_DOWNLOADS_ID)
+    manager.cancel(NOTIFY_ATTENTION_ID)
+}
+
 /** Schedules or cancels the native JobScheduler check. Android runs periodic jobs inexactly to save battery. */
 fun syncAlertSchedule(context: Context, store: Store = Store(context)) {
     val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
@@ -209,6 +219,23 @@ fun syncAlertSchedule(context: Context, store: Store = Store(context)) {
 
 private val alertLock = Mutex()
 
+/** Runs an alert network read while never swallowing coroutine [kotlinx.coroutines.CancellationException]. */
+private suspend inline fun <T> alertCall(block: suspend () -> T): T? = try {
+    block()
+} catch (_: Refused) {
+    null
+} catch (_: Unreachable) {
+    null
+} catch (_: AddressProblem) {
+    null
+} catch (_: IOException) {
+    null
+} catch (_: SerializationException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
+
 /** Captures current markers for connected services without alerting, so historic items stay quiet. */
 suspend fun seedAlertBaselines(context: Context) {
     pollAlerts(Store(context), post = null)
@@ -222,12 +249,12 @@ private suspend fun pollAlerts(store: Store, post: ((AlertItem) -> Unit)?) = ale
     // NZBduck: read-only history and queue (for password-held items).
     store.load(Kind.NZBduck)?.let { c ->
         val items = withTimeoutOrNull(15_000) {
-            runCatching {
+            alertCall {
                 val api = Api(c, Kind.NZBduck)
                 val history = api.history(40).items.orEmpty()
-                val queue = if (prefs.failed) runCatching { api.queue() }.getOrNull() else null
+                val queue = if (prefs.failed) alertCall { api.queue() } else null
                 nzbAlerts(queue, history, prefs, locked)
-            }.getOrNull()
+            }
         }
         if (items != null) {
             val (next, fresh) = diffAlerts(store.alertSeen(Kind.NZBduck), items)
@@ -241,7 +268,7 @@ private suspend fun pollAlerts(store: Store, post: ((AlertItem) -> Unit)?) = ale
         for (k in listOf(Kind.Sonarr, Kind.Radarr)) {
             store.load(k)?.let { c ->
                 val items = withTimeoutOrNull(15_000) {
-                    runCatching { arrAlerts(k, Api(c, k).arrQueue(), prefs, locked) }.getOrNull()
+                    alertCall { arrAlerts(k, Api(c, k).arrQueue(), prefs, locked) }
                 }
                 if (items != null) {
                     val (next, fresh) = diffAlerts(store.alertSeen(k), items)
@@ -252,18 +279,18 @@ private suspend fun pollAlerts(store: Store, post: ((AlertItem) -> Unit)?) = ale
         }
     }
 
-    // qBittorrent: read-only errored/completed checks. Never changes settings.
+    // qBittorrent: read-only bounded errored/completed checks so seen history stays within the 200-item window.
     if (prefs.failed || prefs.finished) {
         store.load(Kind.QBittorrent)?.let { c ->
             val items = withTimeoutOrNull(15_000) {
-                runCatching {
+                alertCall {
                     val api = Api(c, Kind.QBittorrent)
                     val list = buildList {
-                        if (prefs.failed) addAll(api.torrents("errored"))
-                        if (prefs.finished) addAll(api.torrents("completed"))
+                        if (prefs.failed) addAll(api.torrents("errored", sort = "completion_on", limit = QBT_ALERT_LIMIT))
+                        if (prefs.finished) addAll(api.torrents("completed", sort = "completion_on", limit = QBT_ALERT_LIMIT))
                     }.distinctBy { it.hash }
                     torrentAlerts(list, prefs, locked)
-                }.getOrNull()
+                }
             }
             if (items != null) {
                 val (next, fresh) = diffAlerts(store.alertSeen(Kind.QBittorrent), items)

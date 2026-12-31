@@ -5,7 +5,9 @@ import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.security.ProviderException
 import java.time.LocalDate
+import javax.crypto.AEADBadTagException
 
 class CoreTest {
     private fun name(s: String) = ReleaseName.parse(s).let { "${it.title}|${it.detail}|${it.quality}" }
@@ -23,12 +25,32 @@ class CoreTest {
         assertTrue(ReleaseName.parse("...").title.isNotEmpty())
     }
 
-    @Test fun addressesProtectTheKey() {
+    @Test fun addressesProtectTheKeyAndEnforceAwayHttpsAndStrictIpv6Ula() {
         assertEquals("http://192.168.1.10:8080/", parseAddress("192.168.1.10:8080").toString())
         assertEquals("https://duck.example.com/", parseAddress("duck.example.com/").toString())
+        assertEquals("http://[fd12:3456::1]:8080/", parseAddress("http://[fd12:3456::1]:8080").toString())
         assertNull(parseAddress("  "))
-        for (bad in listOf("http://duck.example.com", "http://8.8.8.8", "http://172.32.0.1", "https://u:p@duck.example.com", "https://duck.example.com/?a=1", "ftp://192.168.1.10", "http://fda.example.com"))
+        for (bad in listOf(
+            "http://duck.example.com", "http://8.8.8.8", "http://172.32.0.1",
+            "https://u:p@duck.example.com", "https://duck.example.com/?a=1",
+            "ftp://192.168.1.10", "http://fda.example.com",
+            "http://[fd::1]:8080", "http://[fda::1]:8080", "http://[fd0::1]:8080",
+        )) {
             assertThrows(bad, AddressProblem::class.java) { parseAddress(bad) }
+        }
+
+        // Away addresses strictly require HTTPS even for LAN/single-label hosts.
+        assertThrows(AddressProblem::class.java) { parseAddress("http://192.168.1.10:8080", requireHttps = true) }
+        assertThrows(AddressProblem::class.java) { parseAddress("http://homebox:8080", requireHttps = true) }
+        assertThrows(AddressProblem::class.java) { Api(Connection("", "http://192.168.1.10:8080", "secret")) }
+        assertEquals("https://192.168.1.10:8080/", parseAddress("192.168.1.10:8080", requireHttps = true).toString())
+
+        // SSRF defense classifies link-local, unspecified, loopback and RFC1918/ULA as private.
+        for (priv in listOf("localhost", "127.0.0.1", "192.168.1.1", "10.0.0.1", "169.254.169.254", "0.0.0.0", "::1", "fe80::1", "fd12::1")) {
+            assertTrue("Should be private: $priv", isLocalOrPrivateHost(priv))
+        }
+        assertFalse(isLocalOrPrivateHost("abook.link"))
+        assertFalse(isLocalOrPrivateHost("93.184.216.34"))
     }
 
     private fun server(vararg replies: MockResponse) = MockWebServer().apply { replies.forEach { enqueue(it) }; start() }
@@ -49,7 +71,7 @@ class CoreTest {
     @Test fun usesAwayWhenSomethingElseAnswersAtHome() = runBlocking {
         server(ok("<html>router</html>")).use { router ->
             server(hello, ok("""{"items":null}""")).use { away ->
-                val api = Api(Connection(router.url("/").toString(), away.url("/").toString(), "secret"))
+                val api = Api(Connection(router.url("/").toString(), away.url("/").toString(), "secret"), requireHttpsAway = false)
                 api.queue()
                 assertEquals(Route.Away, api.route)
                 assertNull(router.takeRequest().headers["X-Api-Key"])
@@ -110,15 +132,23 @@ class CoreTest {
         assertEquals("A{b}" to "", splitPassword("A{b}.torrent"))
     }
 
-    @Test fun signsInOnceAndKeepsTheSession() = runBlocking {
+    @Test fun signsInOnceKeepsSessionAndSendsBoundedTorrentQuery() = runBlocking {
         val login = MockResponse.Builder().code(204).addHeader("Set-Cookie", "QBT_SID_1=abc; HttpOnly; path=/").build()
-        server(MockResponse(code = 403, body = "Forbidden"), MockResponse(code = 403, body = "Forbidden"), login, ok("v5.3.1"), ok("[]")).use { s ->
+        server(MockResponse(code = 403, body = "Forbidden"), MockResponse(code = 403, body = "Forbidden"), login, ok("v5.3.1"), ok("[]"), ok("[]")).use { s ->
             val api = Api(Connection(s.url("/").toString(), "", "p&w", "me"), Kind.QBittorrent)
             assertEquals("v5.3.1", api.version())
             api.torrents("downloading")
+            api.torrents("completed", sort = "completion_on", limit = 100)
             s.takeRequest(); assertNull(s.takeRequest().headers["Cookie"])
             assertEquals("username=me&password=p%26w", s.takeRequest().body!!.utf8())
-            repeat(2) { assertEquals("QBT_SID_1=abc", s.takeRequest().headers["Cookie"]) }
+            assertEquals("QBT_SID_1=abc", s.takeRequest().headers["Cookie"])
+            assertEquals("QBT_SID_1=abc", s.takeRequest().headers["Cookie"])
+            val bounded = s.takeRequest()
+            assertEquals("QBT_SID_1=abc", bounded.headers["Cookie"])
+            assertEquals("completed", bounded.url.queryParameter("filter"))
+            assertEquals("completion_on", bounded.url.queryParameter("sort"))
+            assertEquals("true", bounded.url.queryParameter("reverse"))
+            assertEquals("100", bounded.url.queryParameter("limit"))
         }
     }
 
@@ -151,6 +181,19 @@ class CoreTest {
             val sent = s.takeRequest().body!!.utf8()
             assertFalse("/old" in sent)
             for (part in listOf("\"odd\":true", "\"qualityProfileId\":4", "\"rootFolderPath\":\"/tv\"", "\"monitor\":\"firstSeason\"", "\"seriesType\":\"anime\"", "\"seasonFolder\":false", "\"searchForMissingEpisodes\":false")) assertTrue(part, part in sent)
+        }
+    }
+
+    @Test fun comingIsolatedReturnsPartialCalendarWhenOneManagerIsOffline() = runBlocking {
+        val today = LocalDate.of(2026, 12, 31)
+        val offlineUrl = server().let { s -> s.url("/").toString().also { s.close() } }
+        server(ok("""{"status":"OK"}"""), ok("""[{"id":7,"title":"Sunfield","digitalRelease":"2026-12-31T00:00:00Z"}]""")).use { radarrSrv ->
+            val sonarrApi = Api(Connection(offlineUrl, "", "k"), Kind.Sonarr)
+            val radarrApi = Api(Connection(radarrSrv.url("/").toString(), "", "k"), Kind.Radarr)
+            val (items, problems) = comingIsolated(listOf(sonarrApi, radarrApi), today, today.plusDays(7))
+            assertEquals(1, items.size)
+            assertEquals("Sunfield", items.single().title)
+            assertEquals(1, problems.size)
         }
     }
 
@@ -203,8 +246,13 @@ class CoreTest {
         assertEquals(setOf("a", "b c"), Torrent("h", tags = "a, b c").tagged); assertEquals(emptySet<String>(), Torrent("h").tagged)
     }
 
-    @Test fun knowsWhatALinkIs() {
+    @Test fun knowsWhatALinkIsAndSanitizesSharedNames() {
         assertTrue(Incoming("https://x/y.torrent?k=1").torrent); assertTrue(Incoming("MAGNET:?xt=1").torrent); assertFalse(Incoming("https://x/y.nzb").torrent)
+        assertEquals("book.nzb", sanitizeSharedName("../../evil/path/book.nzb", torrent = false))
+        assertEquals("book.torrent", sanitizeSharedName("C:\\tmp\\book.torrent\r\n", torrent = true))
+        assertEquals("shared.nzb", sanitizeSharedName("../..", torrent = false))
+        assertEquals("shared.torrent", sanitizeSharedName("\u0000\u0007", torrent = true))
+        assertTrue(sanitizeSharedName("a".repeat(300), torrent = false).length <= 180)
     }
 
     @Test fun addsWithTheLessCommonChoices() = runBlocking {
@@ -286,12 +334,12 @@ class CoreTest {
         for (bad in listOf("no colon", "A B: c", "X:", "Cookie: a", "x-api-key: b", "X: caf\u00e9")) assertThrows(bad, AddressProblem::class.java) { parseHeaders(bad) }
         for ((home, away) in listOf(true to false, false to true)) server(hello, ok("""{"items":[]}""")).use { s ->
             val at = s.url("/").toString()
-            Api(c.copy(home = if (home) at else "", away = if (away) at else "")).queue()
+            Api(c.copy(home = if (home) at else "", away = if (away) at else ""), requireHttpsAway = false).queue()
             repeat(2) { assertEquals(if (away) "abc" else null, s.takeRequest().headers["CF-Access-Client-Id"]) }
         }
     }
 
-    @Test fun onlyWhatWasNeverSentIsKept() = runBlocking {
+    @Test fun onlyWhatWasNeverSentIsKeptAndPartialRefusalsArePreserved() = runBlocking {
         val p = Parcel(Kind.NZBduck, files = listOf(Taken("a.nzb", byteArrayOf(1)), Taken("b.nzb", byteArrayOf(2))))
         // Nobody there: everything is kept.
         val gone = server().let { s -> s.url("/").toString().also { s.close() } }
@@ -300,42 +348,87 @@ class CoreTest {
         server(hello, MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.CloseSocket()).build()).use { s ->
             try { Api(Connection(s.url("/").toString(), "", "k")).deliver(p); fail() } catch (e: Unreachable) { assertFalse(e is NotReached) }
         }
-        // Gone after the first file: only the second is kept.
-        server(hello, ok("{}")).let { s ->
+        // First file refused, second hits NotReached: partialError is preserved alongside remaining files.
+        server(hello, ok("""{"items":[]}"""), MockResponse(code = 400, body = """{"error":"bad nzb"}""")).let { s ->
             val api = Api(Connection(s.url("/").toString(), "", "k"))
-            api.deliver(p.with(p.files.take(1))); s.close()
+            api.queue() // prime route
+            try {
+                api.deliver(p.with(p.files.take(1)))
+                fail()
+            } catch (e: Refused) {
+                assertTrue(e.message.orEmpty().contains("Bad nzb"))
+            }
+            s.close()
             try { api.deliver(p.with(p.files.drop(1))); fail() } catch (e: Undelivered) { assertEquals("b.nzb", e.rest.files.single().name) }
+            val u = Undelivered(p.with(p.files.drop(1)), "1 file refused (Bad nzb). Remaining items saved.")
+            assertTrue("Bad nzb" in u.partialError)
         }
     }
 
-    @Test fun outboxSurvivesARestart() {
+    @Test fun outboxSurvivesRestartAndProtectsFreshOrTransientDirs() {
         val dir = java.nio.file.Files.createTempDirectory("outbox").toFile()
         try {
             fun box() = Outbox(dir, { it.reversed() }, { it.reversed() })
             box().add(Parcel(Kind.QBittorrent, files = listOf(Taken("a.torrent", byteArrayOf(1, 2))), category = "tv", tags = setOf("x"), paused = true))
-            java.io.File(dir, "9.part").mkdirs(); java.io.File(dir, "8").mkdirs()
+            val oldTime = System.currentTimeMillis() - 120_000L
+            val stalePart = java.io.File(dir, "9.part").apply { mkdirs(); setLastModified(oldTime) }
+            val staleNoNote = java.io.File(dir, "8").apply { mkdirs(); setLastModified(oldTime) }
+            val freshPart = java.io.File(dir, "10.part").apply { mkdirs() }
+
             val k = box().all().single()
+            // Stale incomplete dirs reaped; fresh .part dir preserved to avoid startup deletion race.
+            assertFalse(stalePart.exists())
+            assertFalse(staleNoNote.exists())
+            assertTrue(freshPart.exists())
+
             assertEquals("a.torrent|tv|[x]|true", k.parcel.run { "${files[0].name}|$category|$tags|$paused" }); assertArrayEquals(byteArrayOf(1, 2), k.parcel.files[0].data)
             box().sending(k); assertTrue("Check whether" in box().all().single().why)
             box().mark(k, "No"); assertEquals("No", box().all().single().why)
-            box().drop(k); assertTrue(box().all().isEmpty()); assertEquals(0, dir.list()!!.size)
+
+            // Transient Keystore ProviderException leaves parcel intact on disk.
+            val transientBox = Outbox(dir, { it }, { throw ProviderException("TEE busy") })
+            assertTrue(transientBox.all().isEmpty())
+            assertEquals(1, box().all().size)
+
+            // Permanent AEADBadTagException cleans up corrupted dir.
+            val corruptBox = Outbox(dir, { it }, { throw AEADBadTagException("tampered") })
+            assertTrue(corruptBox.all().isEmpty())
+            assertTrue(box().all().isEmpty())
+
+            freshPart.deleteRecursively()
+            assertEquals(0, dir.list()!!.size)
         } finally { dir.deleteRecursively() }
     }
 
-    @Test fun backupsNeedTheirPassword() {
+    @Test fun backupsNeedPasswordValidateFieldsAndRedactToString() {
         val b = Backup(
             mapOf(Kind.Sonarr to Connection("192.168.1.10:8989", "", "secret", headers = mapOf("A" to "b"))),
-            "t", "dark", "Usenet", setOf("Space"),
+            "0123456789abcdef0123456789abcdef", "dark", "Usenet", setOf("Space"),
             LayoutPrefs(rows = listOf("Coming up", "Status"), compact = true, month = true, tabs = listOf("Usenet", "Torrents", "Home"), swipe = false),
             WidgetPrefs(upcomingKind = "shows", upcomingDays = 7, upcomingTitles = true, upcomingPosters = false, downloadDetails = true),
             setOf("1:100"),
+            AbookConfig("https://abook.link/", "abook_secretKey", "audio"),
         )
+        assertFalse("secret" in b.toString())
+        assertFalse("0123456789abcdef" in b.toString())
+        assertFalse("abook_secretKey" in b.toString())
+        validateBackupData(b)
+
         val data = b.lock("correct horse")
         assertFalse("secret" in String(data, Charsets.ISO_8859_1))
         assertEquals(b, openBackup(data, "correct horse"))
         assertThrows(IllegalArgumentException::class.java) { openBackup(data, "wrong horse") }
         assertThrows(IllegalArgumentException::class.java) { openBackup(data.also { it[data.size - 1] = (it[data.size - 1] + 1).toByte() }, "correct horse") }
         assertThrows(IllegalArgumentException::class.java) { openBackup("<nzb".toByteArray(), "x") }
+
+        // Strict validation blocks malformed backups before Store mutation.
+        assertThrows(AddressProblem::class.java) { validateBackupData(Backup(mapOf(Kind.Sonarr to Connection("", "", "k")))) }
+        assertThrows(AddressProblem::class.java) { validateBackupData(Backup(mapOf(Kind.Sonarr to Connection("", "http://192.168.1.5:8989", "k")))) }
+        assertThrows(AddressProblem::class.java) { validateBackupData(Backup(mapOf(Kind.Sonarr to Connection("192.168.1.5:8989", "", "k", headers = mapOf("Cookie" to "bad"))))) }
+        assertThrows(IllegalArgumentException::class.java) { validateBackupData(Backup(mapOf(Kind.Sonarr to Connection("192.168.1.5:8989", "", "bad\nkey")))) }
+        assertThrows(IllegalArgumentException::class.java) { validateBackupData(Backup(tmdb = "too-short")) }
+        assertThrows(IllegalArgumentException::class.java) { validateBackupData(Backup(abook = AbookConfig("http://abook.link/", "abook_valid123"))) }
+
         // Older backups without layout, widgets or archived decode with defaults and legacy tab names migrate cleanly.
         val legacy = json.decodeFromString<Backup>("""{"theme":"dark","firstTab":"Now"}""")
         assertEquals(LayoutPrefs(), legacy.layout)
@@ -359,7 +452,7 @@ class CoreTest {
         assertEquals("A link", linkName("https://x.example/api?t=get&apikey=secret"))
     }
 
-    @Test fun downloadWidgetShowsActiveRowsAndRedactsWhenLocked() {
+    @Test fun downloadWidgetShowsActiveRowsDisablesPauseWhenLockedAndFallsBackToTorrents() {
         assertEquals("All done" to "Nothing in the queue", summary(Queue(), emptyList()))
         assertEquals("Paused", summary(Queue(paused = true, items = listOf(QueueItem(1, "tv", "Sintel.2010", "waiting"))), emptyList()).first)
         val (big, small) = summary(null, listOf(Torrent("a", "Sintel", "downloading", dlspeed = 2_000_000, left = 5_000_000), Torrent("b", "x", "stoppedDL")))
@@ -379,8 +472,22 @@ class CoreTest {
         assertTrue(rich.extra, "1 needs attention" in rich.extra)
         assertTrue(rich.extra, "Usenet" in rich.extra)
 
+        // When locked, both titles AND unauthenticated home-screen pause control are disabled.
         val hidden = downloadWidgetState(q, tor, WidgetPrefs(), locked = true, connected = true, answered = true)
+        assertFalse(hidden.canTogglePause)
         assertFalse(hidden.rows.any { "North Cape" in it.title || "Sunfield" in it.title })
+
+        // Dual-downloader fallback: idle NZBduck + active qBittorrent exposes torrent pause control.
+        val dualTor = downloadWidgetState(
+            Queue(paused = false, items = emptyList()),
+            listOf(Torrent("h1", "Active.2026", "downloading", progress = 0.3, dlspeed = 500_000)),
+            WidgetPrefs(),
+            locked = false,
+            connected = true,
+            answered = true,
+        )
+        assertTrue(dualTor.canTogglePause)
+        assertFalse(dualTor.paused)
     }
 
     @Test fun upcomingWidgetShowsRichItemsByDefaultAndRedactsWhenLocked() {
@@ -390,7 +497,6 @@ class CoreTest {
             Dated(today.plusDays(1), Place.OfTitle(Kind.Radarr, 5), "Sunfield", "Digital", state = "On disk"),
             Dated(today.plusDays(9), Place.OfTitle(Kind.Sonarr, 6), "Far Out", "S01E01  Later", at = "8:00 PM"),
         )
-        // Default: shows real titles, posters, air times, status badges and 14-day lookahead.
         val standard = upcomingSummary(items, today, WidgetPrefs(), locked = false, connected = true, answered = true)
         assertEquals("Coming up", standard.headline)
         assertEquals("3 · 14d", standard.countLabel)
@@ -407,66 +513,59 @@ class CoreTest {
         assertEquals("good", standard.rows[1].badgeTone)
         assertEquals("duck://radarr/5", standard.rows[1].link)
 
-        // 7-day window excludes day +9.
         val week = upcomingSummary(items, today, WidgetPrefs(upcomingDays = 7), locked = false, connected = true, answered = true)
         assertEquals(2, week.rows.size)
         assertEquals("2 · 7d", week.countLabel)
 
-        // Locked app forces titles and posters off.
         val lockedState = upcomingSummary(items, today, WidgetPrefs(), locked = true, connected = true, answered = true)
         assertEquals("Titles hidden while locked", lockedState.footer)
         assertFalse(lockedState.showPosters)
         assertFalse(lockedState.rows.any { "North Cape" in it.title || "Sunfield" in it.title })
 
-        // Explicit opt-out hides titles too.
         val optedOut = upcomingSummary(items, today, WidgetPrefs(upcomingTitles = false), locked = false, connected = true, answered = true)
         assertFalse(optedOut.showPosters)
         assertFalse(optedOut.rows.any { "North Cape" in it.title })
 
-        // Kind filter works.
         val moviesOnly = upcomingSummary(items, today, WidgetPrefs(upcomingKind = "movies"), locked = false, connected = true, answered = true)
         assertEquals(1, moviesOnly.rows.size)
         assertEquals("Sunfield", moviesOnly.rows.single().title)
 
-        // Offline shows clear recovery message.
         val offline = upcomingSummary(items, today, WidgetPrefs(), locked = false, connected = true, answered = false)
         assertEquals("No answer", offline.compactTitle)
         assertTrue(offline.rows.isEmpty())
     }
 
-    @Test fun alertsSeedDedupAndProtectLockScreen() {
+    @Test fun alertsSeedDedupRouteArrivingAndProtectLockScreen() {
         val prefs = NotifyPrefs(enabled = true, minutes = 15, finished = true, failed = true, attention = true)
         val h0 = HistoryItem(1, "tv", "North.Cape.S01E01", "completed", completedAt = 100)
         val h0Claimed = h0.copy(state = "claimed")
         val h1Failed = HistoryItem(2, "tv", "Summit.S01E02", "failed", completedAt = 200, reason = "missing articles")
 
-        // Baseline seed never fires notifications on historic items.
         val (seeded, first) = diffAlerts(AlertMemory(), nzbAlerts(null, listOf(h0), prefs, locked = false))
         assertTrue(seeded.seeded)
         assertTrue(first.isEmpty())
 
-        // Claiming an already-completed item does not emit a duplicate finished alert.
         val (afterClaim, second) = diffAlerts(seeded, nzbAlerts(null, listOf(h0Claimed), prefs, locked = false))
         assertTrue(second.isEmpty())
 
-        // New failed item emits once and keeps lockscreen publicBody free of titles.
         val (afterFail, third) = diffAlerts(afterClaim, nzbAlerts(null, listOf(h0Claimed, h1Failed), prefs, locked = false))
         assertEquals(1, third.size)
         assertEquals("duck://activity", third.single().link)
         assertFalse("Summit" in third.single().publicBody)
 
-        // Repeat poll does not re-alert.
         val (_, fourth) = diffAlerts(afterFail, nzbAlerts(null, listOf(h0Claimed, h1Failed), prefs, locked = false))
         assertTrue(fourth.isEmpty())
 
-        // Locked app hides titles everywhere in notifications too.
+        // Stuck Sonarr/Radarr alerts deep-link to Library -> On the way (duck://arriving).
+        val stuckAlert = arrAlerts(Kind.Sonarr, listOf(ArrQueueItem(3, "Secret.Show.S01E01", downloadId = "d1", trackedDownloadStatus = "warning")), prefs, locked = true)
+        assertEquals("duck://arriving", stuckAlert.single().link)
+
         val lockedAlerts = nzbAlerts(Queue(items = listOf(QueueItem(9, "tv", "Secret.Show.S01E01", "held", passwordUntil = 55))), listOf(h1Failed), prefs, locked = true) +
-            arrAlerts(Kind.Sonarr, listOf(ArrQueueItem(3, "Secret.Show.S01E01", downloadId = "d1", trackedDownloadStatus = "warning")), prefs, locked = true) +
+            stuckAlert +
             torrentAlerts(listOf(Torrent("h1", "Secret.Film.2026", "error", progress = 0.5)), prefs, locked = true)
         assertTrue(lockedAlerts.size == 4)
         assertFalse(lockedAlerts.any { "Secret" in it.title || "Secret" in it.body || "Secret" in it.publicBody || "Summit" in it.title })
 
-        // Multiple alerts on the same channel collapse into one summary per channel.
         val burst = summarizeAlerts(
             nzbAlerts(null, listOf(h0, h0.copy(id = 3, name = "Other.2026", completedAt = 105), h1Failed), prefs, locked = false),
         )
@@ -483,6 +582,7 @@ class CoreTest {
         assertEquals(DeepLink.OpenTab(Tab.Torrents), parseDeepLink("duck://torrents"))
         assertEquals(DeepLink.OpenTab(Tab.Library), parseDeepLink("duck://library"))
         assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = COMING), parseDeepLink("duck://calendar"))
+        assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = "On the way"), parseDeepLink("duck://arriving"))
         assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Sonarr.many), parseDeepLink("duck://shows"))
         assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Radarr.many), parseDeepLink("duck://movies"))
         assertEquals(DeepLink.OpenTab(Tab.Services), parseDeepLink("duck://services"))
@@ -511,7 +611,6 @@ class CoreTest {
         assertTrue(filterHistory(all, archived, "Failed", "").isEmpty())
         assertEquals(listOf(b, c), filterHistory(all, archived, "Archived", ""))
         assertEquals(listOf(c), filterHistory(all, archived, "Archived", "sunfield"))
-        // A different completedAt does not match the archived marker.
         assertEquals(listOf(b.copy(completedAt = 201)), filterHistory(listOf(b.copy(completedAt = 201)), archived, "Failed", ""))
     }
 

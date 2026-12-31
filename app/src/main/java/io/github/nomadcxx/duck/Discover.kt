@@ -11,7 +11,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
-import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import java.io.IOException
 import java.time.LocalDate
@@ -41,12 +41,19 @@ data class Art(val coverType: String = "", val remoteUrl: String = "")
 @Serializable
 data class Rating(val value: Double = 0.0)
 
+private fun safeRemotePicture(raw: String): String {
+    val clean = raw.trim()
+    if (clean.isEmpty()) return ""
+    val u = clean.toHttpUrlOrNull() ?: return ""
+    return if (u.isHttps || isHomeHost(u.host)) clean else ""
+}
+
 fun DiscoverMovie.pick() = Pick(
     Kind.Radarr, 0, title, year, overview,
     // Full-size posters run to megabytes each. A collection names its poster only among its pictures.
-    remotePoster.ifEmpty { images.find { it.coverType == "poster" }?.remoteUrl.orEmpty() }.replace("/t/p/original/", "/t/p/w342/"),
+    safeRemotePicture(remotePoster.ifEmpty { images.find { it.coverType == "poster" }?.remoteUrl.orEmpty() }.replace("/t/p/original/", "/t/p/w342/")),
     (ratings["imdb"] ?: ratings["tmdb"])?.value ?: 0.0, genres, studio, runtime, youTubeTrailerId, isExisting, tmdbId,
-    images.find { it.coverType == "fanart" }?.remoteUrl.orEmpty().replace("/t/p/original/", "/t/p/w780/"),
+    safeRemotePicture(images.find { it.coverType == "fanart" }?.remoteUrl.orEmpty().replace("/t/p/original/", "/t/p/w780/")),
 )
 
 const val RECOMMENDED = "Recommended for you"
@@ -101,7 +108,7 @@ private const val MAZE = "Show listings from TVmaze"
 
 /** TVmaze's public schedule. Asked without anything about the owner. */
 object Maze {
-    private val http = OkHttpClient.Builder().connectTimeout(6, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val http = SharedHttp.base.newBuilder().connectTimeout(6, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
 
     suspend fun week(today: LocalDate): List<MazeEpisode> = coroutineScope {
         // Their limit is 20 requests in 10 seconds; this makes 14.
@@ -110,11 +117,14 @@ object Maze {
             .map { path -> async { gate.withPermit { read(path) } } }.awaitAll().flatten()
     }
 
-    private suspend fun read(path: String): List<MazeEpisode> = withContext(Dispatchers.IO) {
-        try {
-            http.newCall(Request.Builder().url("https://api.tvmaze.com/$path").header("User-Agent", "DUCK").build()).execute().use { r ->
-                if (!r.isSuccessful) throw Unreachable("TVmaze answered with error ${r.code}.")
-                json.decodeFromString(ListSerializer(MazeEpisode.serializer()), r.body.string())
+    private suspend fun read(path: String): List<MazeEpisode> {
+        return try {
+            val r = http.newCall(Request.Builder().url("https://api.tvmaze.com/$path").header("User-Agent", "DUCK").build()).awaitResponse()
+            withContext(Dispatchers.IO) {
+                r.use { resp ->
+                    if (!resp.isSuccessful) throw Unreachable("TVmaze answered with error ${resp.code}.")
+                    json.decodeFromString(ListSerializer(MazeEpisode.serializer()), readBoundedText(resp.body.byteStream(), 8L shl 20))
+                }
             }
         } catch (_: IOException) { throw Unreachable("TVmaze did not answer.")
         } catch (_: SerializationException) { throw Unreachable("TVmaze answered with something DUCK does not understand.") }

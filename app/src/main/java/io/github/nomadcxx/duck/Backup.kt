@@ -21,7 +21,9 @@ data class Backup(
     val widgets: WidgetPrefs = WidgetPrefs(),
     val archived: Set<String> = emptySet(),
     val abook: AbookConfig? = null,
-)
+) {
+    override fun toString() = "Backup(services=${services.keys})"
+}
 
 @Serializable
 data class LayoutPrefs(

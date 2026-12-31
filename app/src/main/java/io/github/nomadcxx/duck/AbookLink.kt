@@ -7,11 +7,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Credentials
@@ -23,15 +21,20 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
+import org.xml.sax.ext.DeclHandler
+import org.xml.sax.ext.LexicalHandler
 import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.StringReader
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
+import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import javax.xml.XMLConstants
 import javax.xml.parsers.SAXParserFactory
 
 /** Saved abook.link + NZB index credentials. Stored encrypted via Android Keystore and .duckbackup. */
@@ -45,10 +48,14 @@ data class AbookConfig(
     val easyNewsUser: String = "",
     val easyNewsPass: String = "",
 ) {
-    val configured get() = apiKey.startsWith("abook_") && apiKey.length > 6
+    val configured get() = isValidAbookApiKey(apiKey)
     val hasNzbKing get() = nzbKingUser.isNotBlank() && nzbKingPass.isNotBlank()
     val hasEasyNews get() = easyNewsUser.isNotBlank() && easyNewsPass.isNotBlank()
+    override fun toString() = "AbookConfig(configured=$configured, category=$category)"
 }
+
+fun isValidAbookApiKey(key: String): Boolean =
+    key.startsWith("abook_") && key.length > "abook_".length && key.all { it in '!'..'~' }
 
 /** Major abook.link release boards, matching Yorkie's curated slugs. */
 enum class AbookBoard(val label: String, val slug: String) {
@@ -95,7 +102,9 @@ data class AbookUnlock(
     val searchString: String,
     val password: String,
     val thanked: Boolean,
-)
+) {
+    override fun toString() = "AbookUnlock(discussionId=$discussionId, thanked=$thanked)"
+}
 
 enum class GrabState { Running, Done, Missed, Failed }
 
@@ -129,17 +138,18 @@ class AbookClient(
     private val gate = Mutex()
     private var lastRequestAt = 0L
 
-    // Redirects stay off so the Bearer API key never leaks across origins.
-    private val http = OkHttpClient.Builder()
-        .followRedirects(false)
+    // Derived from SharedHttp.base (redirects off, remote cleartext blocked, shared pool).
+    private val http = SharedHttp.base.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
     // Single-shot non-retrying client for POST /unlock (matching Api.once).
-    private val once = http.newBuilder()
+    private val once = SharedHttp.base.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
-        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+        .connectionPool(SharedHttp.oncePool)
         .addNetworkInterceptor { chain ->
             val r = chain.proceed(chain.request())
             if (r.code == 503) r.newBuilder().removeHeader("Retry-After").build() else r
@@ -150,6 +160,9 @@ class AbookClient(
         if (!apiKey.startsWith("abook_") || apiKey.length <= "abook_".length) {
             throw Refused(400, "abook.link API key must start with abook_")
         }
+        if (!apiKey.all { it in '!'..'~' }) {
+            throw Refused(400, "abook.link API key contains invalid characters. Copy it again.")
+        }
         val clean = endpoint.trim()
         val parsed = clean.toHttpUrlOrNull()
         if (parsed == null || (parsed.scheme != "http" && parsed.scheme != "https") ||
@@ -157,6 +170,9 @@ class AbookClient(
             parsed.encodedQuery != null || '#' in clean
         ) {
             throw Refused(400, "Invalid abook.link address.")
+        }
+        if (!parsed.isHttps && !isHomeHost(parsed.host)) {
+            throw Refused(400, "Use https:// for ${parsed.host}. Plain http would expose your abook.link API key.")
         }
         origin = HttpUrl.Builder().scheme(parsed.scheme).host(parsed.host).apply {
             val defaultPort = if (parsed.scheme == "https") 443 else 80
@@ -207,8 +223,10 @@ class AbookClient(
         if (!VALID_ABOOK_ID.matches(entry.id)) throw Refused(400, "Invalid abook.link discussion ID.")
         val resp = getJson<AbookBookRespDto>("books/${entry.id}")
         val item = resp.item
-        val id = item.id.ifEmpty { entry.id }
-        if (!VALID_ABOOK_ID.matches(id)) throw Unreachable("abook.link returned an unexpected reply.")
+        if (item.id.isNotEmpty() && item.id != entry.id) {
+            throw Unreachable("abook.link returned details for a different release.")
+        }
+        val id = entry.id
         val detail = item.details
         val board = AbookBoard.fromSlug(item.board?.slug) ?: entry.board
         return entry.copy(
@@ -271,25 +289,24 @@ class AbookClient(
             if (lastRequestAt > 0L && wait > 0L) delay(wait)
             lastRequestAt = System.nanoTime() / 1_000_000L
         }
-        withContext(Dispatchers.IO) {
-            val req = Request.Builder()
-                .url(baseUrl + path)
-                .header("Authorization", "Bearer $apiKey")
-                .header("Accept", "application/json")
-                .header("User-Agent", "DUCK")
-                .apply {
-                    if (method == "POST") post(okhttp3.RequestBody.EMPTY) else get()
+        val req = Request.Builder()
+            .url(baseUrl + path)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Accept", "application/json")
+            .header("User-Agent", "DUCK")
+            .apply { if (method == "POST") post(okhttp3.RequestBody.EMPTY) else get() }
+            .build()
+        try {
+            val r = client.newCall(req).awaitResponse()
+            withContext(Dispatchers.IO) {
+                r.use { resp ->
+                    val bytes = readBoundedBytes(resp.body.byteStream(), ABOOK_API_LIMIT)
+                    RawReply(resp.code, String(bytes, StandardCharsets.UTF_8), resp.header("Retry-After"))
                 }
-                .build()
-            try {
-                client.newCall(req).execute().use { r ->
-                    val bytes = readBounded(r.body.byteStream(), ABOOK_API_LIMIT)
-                    RawReply(r.code, String(bytes, StandardCharsets.UTF_8), r.header("Retry-After"))
-                }
-            } catch (_: IOException) {
-                if (method == "POST") throw Unreachable(ABOOK_UNLOCK_RETRY)
-                throw Unreachable("abook.link did not answer.")
             }
+        } catch (_: IOException) {
+            if (method == "POST") throw Unreachable(ABOOK_UNLOCK_RETRY)
+            throw Unreachable("abook.link did not answer.")
         }
     }
 
@@ -345,6 +362,8 @@ class AbookClient(
                 Refused(429, if (wait.isNotEmpty()) "abook.link daily unlock limit reached; try again in $wait." else "abook.link daily unlock limit reached.")
             code == "rate_limited" || status == 429 ->
                 Refused(429, if (wait.isNotEmpty()) "abook.link rate limit reached; try again in $wait." else "abook.link rate limit reached.")
+            status in 300..399 ->
+                Refused(status, "That abook.link address redirects elsewhere; use https://abook.link/ directly.")
             status in 500..599 ->
                 Unreachable(if (forUnlock) ABOOK_UNLOCK_RETRY else "abook.link answered with error $status.")
             else -> Refused(status, "abook.link refused the request.")
@@ -358,15 +377,13 @@ const val NZB_LIMIT = 32L shl 20
 private const val SEARCH_LIMIT = 2L shl 20
 private const val EASYNEWS_LIMIT = 16L shl 20
 
-private val UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-private val KING_ID_REGEX = Regex("^[0-9a-f]{24}$")
-private val KING_PARTS_REGEX = Regex("parts:\\s*(\\d+)/(\\d+)", RegexOption.IGNORE_CASE)
+private val UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", RegexOption.IGNORE_CASE)
+private val KING_ID_REGEX = Regex("^[0-9a-f]{24}$", RegexOption.IGNORE_CASE)
+private val KING_PARTS_REGEX = Regex("parts:\\s*(\\d+)\\s*/\\s*(\\d+)", RegexOption.IGNORE_CASE)
 private val XML_ENC_REGEX = Regex("""^<\?xml[^>]*\sencoding\s*=\s*["']([A-Za-z0-9._-]+)["']""")
-private val NZB_DTD_REGEX = Regex("""^<!DOCTYPE\s+nzb\s+(?:SYSTEM\s+|PUBLIC\s+(?:"[^"]*"|'[^']*')\s+)(?:"[^"<>\[\]]+"|'[^'<>\[\]]+')\s*>$""")
-private val DOCTYPE_SCAN = Regex("""<!DOCTYPE[^>]*>""", RegexOption.IGNORE_CASE)
-private val ENTITY_SCAN = Regex("""<!ENTITY\b""", RegexOption.IGNORE_CASE)
+private val ALLOWED_PREDEFINED_ENTITIES = setOf("amp", "lt", "gt", "quot", "apos")
 
-private sealed class IndexMiss(val reason: String, val missed: Boolean = false) : Exception(reason) {
+internal sealed class IndexMiss(val reason: String, val missed: Boolean = false) : Exception(reason) {
     class NoMatch : IndexMiss("no match", missed = true)
     class Several : IndexMiss("several matches", missed = true)
     class Unrecognised : IndexMiss("page not recognised")
@@ -404,8 +421,7 @@ class NzbKingClient(
 ) {
     private val base = origin.trimEnd('/')
     private val loginMutex = Mutex()
-    private val http = OkHttpClient.Builder()
-        .followRedirects(false)
+    private val http = SharedHttp.base.newBuilder()
         .cookieJar(MemoryCookieJar())
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -419,9 +435,9 @@ class NzbKingClient(
     suspend fun check() = loginMutex.withLock {
         try {
             signIn()
-        } catch (e: IndexMiss.Unauthorized) {
+        } catch (_: IndexMiss.Unauthorized) {
             throw Refused(401, "NZBKing did not accept the login.")
-        } catch (e: IndexMiss.Unrecognised) {
+        } catch (_: IndexMiss.Unrecognised) {
             throw Unreachable("NZBKing returned an unexpected reply.")
         } catch (_: IndexMiss) {
             throw Unreachable("NZBKing is temporarily unavailable.")
@@ -439,15 +455,13 @@ class NzbKingClient(
         val quoted = "\"${code.replace("\"", " ")}\""
         val ref = "$base/search/?q=${urlEncode(quoted)}"
         var page = fetchText(http, ref, SEARCH_LIMIT)
-        if ("did not match any documents" in page) throw IndexMiss.NoMatch()
         if (isSignedOut(page)) {
             signIn()
             page = fetchText(http, ref, SEARCH_LIMIT)
             if (isSignedOut(page)) throw IndexMiss.Unauthorized()
         }
-        if (!Regex("""class\s*=\s*['"][^'"]*\bsearch-results\b[^'"]*['"]""").containsMatchIn(page)) {
-            throw IndexMiss.Unrecognised()
-        }
+        if ("did not match any documents" in page) throw IndexMiss.NoMatch()
+        if (!hasCssClass(page, "search-results")) throw IndexMiss.Unrecognised()
         page
     }
 
@@ -465,27 +479,28 @@ class NzbKingClient(
             .add("currenturl", "")
             .add("csrfmiddlewaretoken", token)
             .build()
-        val body = withContext(Dispatchers.IO) {
-            val req = Request.Builder()
-                .url("$base/signin/")
-                .header("Origin", base)
-                .header("Referer", "$base/signin.html")
-                .header("User-Agent", "DUCK")
-                .post(form)
-                .build()
-            try {
-                http.newCall(req).execute().use { r ->
-                    if (r.code == 401 || r.code == 403) throw IndexMiss.Unauthorized()
-                    if (r.code !in 200..299) throw IndexMiss.Unavailable()
-                    String(readBounded(r.body.byteStream(), 1L shl 20), StandardCharsets.UTF_8)
+        val req = Request.Builder()
+            .url("$base/signin/")
+            .header("Origin", base)
+            .header("Referer", "$base/signin.html")
+            .header("User-Agent", "DUCK")
+            .post(form)
+            .build()
+        val body = try {
+            val r = http.newCall(req).awaitResponse()
+            withContext(Dispatchers.IO) {
+                r.use { resp ->
+                    if (resp.code == 401 || resp.code == 403) throw IndexMiss.Unauthorized()
+                    if (resp.code !in 200..299) throw IndexMiss.Unavailable()
+                    String(readBoundedBytes(resp.body.byteStream(), 1L shl 20), StandardCharsets.UTF_8)
                 }
-            } catch (e: IndexMiss) {
-                throw e
-            } catch (_: java.net.SocketTimeoutException) {
-                throw IndexMiss.TimedOut()
-            } catch (_: IOException) {
-                throw IndexMiss.Unavailable()
             }
+        } catch (e: IndexMiss) {
+            throw e
+        } catch (_: SocketTimeoutException) {
+            throw IndexMiss.TimedOut()
+        } catch (_: IOException) {
+            throw IndexMiss.Unavailable()
         }
         val reply = runCatching { json.decodeFromString<KingLoginReply>(body) }.getOrNull()
         val status = reply?.status ?: throw IndexMiss.Unrecognised()
@@ -505,8 +520,7 @@ class EasyNewsClient(
 ) {
     private val base = origin.trimEnd('/')
     private val auth = Credentials.basic(username, password, StandardCharsets.UTF_8)
-    private val http = OkHttpClient.Builder()
-        .followRedirects(false)
+    private val http = SharedHttp.base.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
@@ -566,22 +580,25 @@ class EasyNewsClient(
         return validateAndNormalizeNzb(data)
     }
 
-    private suspend fun send(method: String, url: String, body: okhttp3.RequestBody?, limit: Long): ByteArray = withContext(Dispatchers.IO) {
+    private suspend fun send(method: String, url: String, body: okhttp3.RequestBody?, limit: Long): ByteArray {
         val req = Request.Builder()
             .url(url)
             .header("Authorization", auth)
             .header("User-Agent", "DUCK")
             .method(method, body)
             .build()
-        try {
-            http.newCall(req).execute().use { r ->
-                if (r.code == 401 || r.code == 403) throw IndexMiss.Unauthorized()
-                if (r.code !in 200..299) throw IndexMiss.Unavailable()
-                readBounded(r.body.byteStream(), limit)
+        return try {
+            val r = http.newCall(req).awaitResponse()
+            withContext(Dispatchers.IO) {
+                r.use { resp ->
+                    if (resp.code == 401 || resp.code == 403) throw IndexMiss.Unauthorized()
+                    if (resp.code !in 200..299) throw IndexMiss.Unavailable()
+                    readBoundedBytes(resp.body.byteStream(), limit)
+                }
             }
         } catch (e: IndexMiss) {
             throw e
-        } catch (_: java.net.SocketTimeoutException) {
+        } catch (_: SocketTimeoutException) {
             throw IndexMiss.TimedOut()
         } catch (_: IOException) {
             throw IndexMiss.Unavailable()
@@ -611,8 +628,7 @@ class NzbResolver(
     private val king: NzbKingClient? = null,
     private val easy: EasyNewsClient? = null,
 ) {
-    private val http = OkHttpClient.Builder()
-        .followRedirects(false)
+    private val http = SharedHttp.base.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
@@ -659,7 +675,7 @@ class NzbResolver(
         val body = fetchText(http, "$base/api/search?q=${urlEncode(code)}", SEARCH_LIMIT)
         val parsed = runCatching { json.decodeFromString<NzbIndexResp>(body) }.getOrNull()
         val items = parsed?.takeIf { !it.error }?.data?.content ?: throw IndexMiss.Unrecognised()
-        val ids = items.filter { it.complete && UUID_REGEX.matches(it.id) && containsToken(it.name, code) }.map { it.id }
+        val ids = items.filter { it.complete && UUID_REGEX.matches(it.id) && containsToken(it.name, code) }.map { it.id }.distinct()
         val id = only(ids)
         return downloadNzb(http, "$base/api/download/$id.nzb")
     }
@@ -674,46 +690,73 @@ class NzbResolver(
     }
 }
 
-// ---- HTML parsing, NZB XML validation & helpers (pure Kotlin, zero extra dependencies)
+// ---- HTML parsing, XXE-hardened NZB XML validation & canonicalization
+
+private fun hasCssClass(html: String, className: String): Boolean =
+    Regex("""class\s*=\s*['"](?:[^'"]*\s)?${Regex.escape(className)}(?:\s[^'"]*)?['"]""", RegexOption.IGNORE_CASE).containsMatchIn(html)
+
+private fun extractBalancedDivBody(html: String, openTagEnd: Int): String? {
+    val divTag = Regex("""<(/?)div\b[^>]*>""", RegexOption.IGNORE_CASE)
+    var depth = 1
+    for (m in divTag.findAll(html, openTagEnd)) {
+        if (m.groupValues[1] == "/") {
+            depth--
+            if (depth == 0) return html.substring(openTagEnd, m.range.first)
+        } else if (!m.value.endsWith("/>")) {
+            depth++
+        }
+    }
+    return null
+}
 
 internal fun parseKingResults(html: String, code: String): List<String> {
-    val chunks = Regex("""<div\b[^>]*class\s*=\s*['"][^'"]*\bsearch-result\b[^'"]*['"][^>]*>""", RegexOption.IGNORE_CASE).split(html)
-    if (chunks.size <= 1) return emptyList()
+    val rowOpen = Regex("""<div\b[^>]*class\s*=\s*['"](?:[^'"]*\s)?search-result(?:\s[^'"]*)?['"][^>]*>""", RegexOption.IGNORE_CASE)
+    val subjOpen = Regex("""<div\b[^>]*class\s*=\s*['"](?:[^'"]*\s)?search-subject(?:\s[^'"]*)?['"][^>]*>""", RegexOption.IGNORE_CASE)
+    val nzbInput = Regex("""<input\b[^>]*\bname\s*=\s*['"]nzb['"][^>]*\bvalue\s*=\s*['"]([0-9a-f]{24})['"]|<input\b[^>]*\bvalue\s*=\s*['"]([0-9a-f]{24})['"][^>]*\bname\s*=\s*['"]nzb['"]""", RegexOption.IGNORE_CASE)
+    val matches = rowOpen.findAll(html).toList()
+    if (matches.isEmpty()) return emptyList()
     val ids = mutableListOf<String>()
     var matched = false
-    for (row in chunks.drop(1)) {
-        val subjMatch = Regex("""<div\b[^>]*class\s*=\s*['"][^'"]*\bsearch-subject\b[^'"]*['"][^>]*>(.*?)</div>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(row)
-            ?: continue
-        val cellHtml = subjMatch.groupValues[1]
+    for (idx in matches.indices) {
+        val start = matches[idx].range.last + 1
+        val end = if (idx + 1 < matches.size) matches[idx + 1].range.first else html.length
+        val row = extractBalancedDivBody(html, start) ?: html.substring(start, end)
+        val sm = subjOpen.find(row) ?: continue
+        val cellHtml = extractBalancedDivBody(row, sm.range.last + 1) ?: continue
         val fullCellText = unescapeHtml(stripTags(cellHtml))
-        // Subject is the direct text inside .search-subject before child links/buttons.
         val ownText = unescapeHtml(stripTags(cellHtml.replace(Regex("""<(a|button|span)\b[^>]*>.*?</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")))
         val parts = KING_PARTS_REGEX.find(fullCellText)
-        if (!containsToken(ownText, code) || (parts != null && parts.groupValues[1] != parts.groupValues[2])) continue
+        val incompleteParts = parts != null && run {
+            val got = parts.groupValues[1].toLongOrNull() ?: 0L
+            val tot = parts.groupValues[2].toLongOrNull() ?: 0L
+            got <= 0L || got != tot
+        }
+        if (!containsToken(ownText, code) || incompleteParts) continue
         matched = true
-        val id = Regex("""<input\b[^>]*\bname\s*=\s*['"]nzb['"][^>]*\bvalue\s*=\s*['"]([0-9a-f]{24})['"]|<input\b[^>]*\bvalue\s*=\s*['"]([0-9a-f]{24})['"][^>]*\bname\s*=\s*['"]nzb['"]""", RegexOption.IGNORE_CASE)
-            .find(row)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
-        if (id != null && KING_ID_REGEX.matches(id)) ids += id
+        val id = nzbInput.find(row)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
+        if (id != null && KING_ID_REGEX.matches(id)) ids += id.lowercase()
     }
     if (matched && ids.isEmpty()) throw IndexMiss.Unrecognised()
-    return ids
+    return ids.distinct()
 }
 
 internal fun parseBinsearchResults(html: String, code: String): List<String> {
     val rows = Regex("""<tr\b[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).findAll(html)
+    val detailLinks = Regex("""<a\b[^>]*href\s*=\s*['"]/details/[^'"]*['"][^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    val completeSpan = Regex("""<span\b[^>]*class\s*=\s*['"](?:[^'"]*\s)?complete(?:\s[^'"]*)?['"]""", RegexOption.IGNORE_CASE)
     val ids = mutableListOf<String>()
     for (m in rows) {
         val row = m.groupValues[1]
         val cb = Regex("""<input\b[^>]*type\s*=\s*['"]checkbox['"][^>]*name\s*=\s*['"]([^'"]+)['"]|<input\b[^>]*name\s*=\s*['"]([^'"]+)['"][^>]*type\s*=\s*['"]checkbox['"]""", RegexOption.IGNORE_CASE)
             .find(row)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } } ?: continue
         if (!isBinsearchCollection(cb)) continue
-        if (!Regex("""<span\b[^>]*class\s*=\s*['"][^'"]*\bcomplete\b[^'"]*['"]""", RegexOption.IGNORE_CASE).containsMatchIn(row)) continue
-        val subjectHtml = Regex("""<a\b[^>]*href\s*=\s*['"]/details/[^'"]*['"][^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(row)?.groupValues?.get(1) ?: continue
-        val subject = unescapeHtml(stripTags(subjectHtml))
-        if (containsToken(subject, code)) ids += cb
+        if (!completeSpan.containsMatchIn(row)) continue
+        val anyMatch = detailLinks.findAll(row).any { link ->
+            containsToken(unescapeHtml(stripTags(link.groupValues[1])), code)
+        }
+        if (anyMatch) ids += cb
     }
-    return ids
+    return ids.distinct()
 }
 
 internal fun extractCsrfToken(html: String): String? {
@@ -754,48 +797,99 @@ private fun only(ids: List<String>): String = when (ids.size) {
     else -> throw IndexMiss.Several()
 }
 
-/** Rewrites Latin-1 / ISO-8859-1 declared NZBs to UTF-8 so downloaders always accept them. */
-internal fun utf8Nzb(data: ByteArray): ByteArray {
+private fun hasNonUtf8BomOrNul(data: ByteArray): Boolean {
+    if (data.size >= 2) {
+        val b0 = data[0].toInt() and 0xFF
+        val b1 = data[1].toInt() and 0xFF
+        if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF)) return true // UTF-16/UTF-32 BOM
+    }
+    if (data.size >= 4) {
+        val b0 = data[0].toInt() and 0xFF; val b1 = data[1].toInt() and 0xFF
+        val b2 = data[2].toInt() and 0xFF; val b3 = data[3].toInt() and 0xFF
+        if (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF) return true // UTF-32BE BOM
+    }
+    // Reject NUL bytes (UTF-16 without BOM or binary garbage).
+    val checkLen = minOf(data.size, 8192)
+    for (i in 0 until checkLen) if (data[i].toInt() == 0) return true
+    return false
+}
+
+/** Strips UTF-8 BOM and rewrites Latin-1 / Windows-1252 declared NZBs to UTF-8. */
+internal fun utf8Nzb(raw: ByteArray): ByteArray {
+    val data = if (raw.size >= 3 && (raw[0].toInt() and 0xFF) == 0xEF && (raw[1].toInt() and 0xFF) == 0xBB && (raw[2].toInt() and 0xFF) == 0xBF) {
+        raw.copyOfRange(3, raw.size)
+    } else raw
     val head = String(data, 0, minOf(data.size, 256), StandardCharsets.ISO_8859_1)
     val match = XML_ENC_REGEX.find(head) ?: return data
     val enc = match.groupValues[1].lowercase()
-    if (enc !in setOf("iso-8859-1", "latin1", "us-ascii")) return data
-    val range = match.groups[1]!!.range
-    val restLatin = String(data, range.last + 1, data.size - (range.last + 1), StandardCharsets.ISO_8859_1)
-    val prefix = data.copyOfRange(0, range.first)
-    return prefix + "UTF-8".toByteArray(StandardCharsets.UTF_8) + restLatin.toByteArray(StandardCharsets.UTF_8)
-}
-
-/** Validates an NZB document safely (XXE-blocked, structure-checked) and returns UTF-8 bytes. */
-internal fun validateAndNormalizeNzb(raw: ByteArray): ByteArray {
-    if (raw.isEmpty() || raw.size.toLong() > NZB_LIMIT) throw IndexMiss.Unusable()
-    val data = utf8Nzb(raw)
-    val prefix = String(data, 0, minOf(data.size, 4096), StandardCharsets.UTF_8)
-    if (ENTITY_SCAN.containsMatchIn(prefix)) throw IndexMiss.Unusable()
-    val dtds = DOCTYPE_SCAN.findAll(prefix).toList()
-    if (dtds.size > 1 || (dtds.size == 1 && !NZB_DTD_REGEX.matches(dtds[0].value.trim()))) {
-        throw IndexMiss.Unusable()
+    val charset: Charset = when (enc) {
+        "iso-8859-1", "iso_8859-1", "latin1", "latin-1", "us-ascii", "iso-8859-15" -> StandardCharsets.ISO_8859_1
+        "windows-1252", "cp1252" -> runCatching { Charset.forName("windows-1252") }.getOrDefault(StandardCharsets.ISO_8859_1)
+        else -> return data
     }
-    if (!parseNzbStructure(data)) throw IndexMiss.Unusable()
-    return data
+    val range = match.groups[1]!!.range
+    val restDecoded = String(data, range.last + 1, data.size - (range.last + 1), charset)
+    val prefix = data.copyOfRange(0, range.first)
+    return prefix + "UTF-8".toByteArray(StandardCharsets.UTF_8) + restDecoded.toByteArray(StandardCharsets.UTF_8)
 }
 
-private fun parseNzbStructure(data: ByteArray, collectSubjects: MutableList<String>? = null): Boolean {
+private data class ParsedNzbSegment(val bytes: Long, val number: Long, val messageId: String)
+private data class ParsedNzbFile(val poster: String, val date: String, val subject: String, val groups: List<String>, val segments: List<ParsedNzbSegment>)
+
+/**
+ * Validates an NZB document safely (UTF-16/XXE/entity/Billion-Laughs blocked via SAX LexicalHandler & DeclHandler
+ * regardless of prolog size) and re-emits clean canonical UTF-8 NZB XML with no DOCTYPE/DTD.
+ */
+internal fun validateAndNormalizeNzb(raw: ByteArray): ByteArray {
+    if (raw.isEmpty() || raw.size.toLong() > NZB_LIMIT || hasNonUtf8BomOrNul(raw)) throw IndexMiss.Unusable()
+    val data = utf8Nzb(raw)
+    val files = parseNzbStructure(data) ?: throw IndexMiss.Unusable()
+    return renderCanonicalNzb(files)
+}
+
+private fun parseNzbStructure(data: ByteArray): List<ParsedNzbFile>? {
     val factory = SAXParserFactory.newInstance().apply {
         isNamespaceAware = true
+        val _ = runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
         val _ = runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
         val _ = runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
         val _ = runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
     }
     val stack = ArrayDeque<String>()
     var rootSeen = false
-    var files = 0
-    var segments = 0
-    var segmentText = StringBuilder()
+    var dtdSeen = false
     var invalid = false
 
-    val handler = object : DefaultHandler() {
+    val parsedFiles = mutableListOf<ParsedNzbFile>()
+    var curPoster = ""; var curDate = ""; var curSubject = ""
+    var curGroups = mutableListOf<String>()
+    var curSegments = mutableListOf<ParsedNzbSegment>()
+    var curSegBytes = 0L; var curSegNum = 0L
+    var textBuf = StringBuilder()
+
+    val handler = object : DefaultHandler(), LexicalHandler, DeclHandler {
         override fun resolveEntity(publicId: String?, systemId: String?): InputSource = InputSource(StringReader(""))
+
+        override fun startDTD(name: String?, publicId: String?, systemId: String?) {
+            if (rootSeen || dtdSeen || name != "nzb") { invalid = true; return }
+            if (systemId.isNullOrBlank() || '[' in systemId || ']' in systemId) { invalid = true; return }
+            dtdSeen = true
+        }
+        override fun endDTD() {}
+        override fun startEntity(name: String?) {
+            if (name != null && name != "[dtd]" && name !in ALLOWED_PREDEFINED_ENTITIES) invalid = true
+        }
+        override fun endEntity(name: String?) {}
+        override fun startCDATA() {}
+        override fun endCDATA() {}
+        override fun comment(ch: CharArray?, start: Int, length: Int) {}
+
+        // Reject ALL entity declarations (blocks XXE & Billion Laughs regardless of offset).
+        override fun internalEntityDecl(name: String?, value: String?) { invalid = true }
+        override fun externalEntityDecl(name: String?, publicId: String?, systemId: String?) { invalid = true }
+        override fun elementDecl(name: String?, model: String?) {}
+        override fun attributeDecl(eName: String?, aName: String?, type: String?, mode: String?, value: String?) {}
+        override fun unparsedEntityDecl(name: String?, publicId: String?, systemId: String?, notationName: String?) { invalid = true }
 
         override fun startElement(uri: String?, localName: String?, qName: String?, attrs: Attributes?) {
             if (invalid) return
@@ -810,63 +904,139 @@ private fun parseNzbStructure(data: ByteArray, collectSubjects: MutableList<Stri
                 }
                 rootSeen = true
             } else if (name == "file" && stack.size == 1) {
-                segments = 0
-                attrs?.getValue("subject")?.let { collectSubjects?.add(it) }
+                curPoster = attrs?.getValue("poster").orEmpty()
+                curDate = attrs?.getValue("date").orEmpty()
+                curSubject = attrs?.getValue("subject").orEmpty()
+                curGroups = mutableListOf()
+                curSegments = mutableListOf()
+            } else if (name == "group" && stack.size == 3 && stack.elementAt(1) == "file" && stack.elementAt(2) == "groups") {
+                textBuf = StringBuilder()
             } else if (name == "segment" && stack.size == 3 && stack.elementAt(1) == "file" && stack.elementAt(2) == "segments") {
                 val b = attrs?.getValue("bytes")?.toLongOrNull()
                 val n = attrs?.getValue("number")?.toLongOrNull()
                 if (b == null || b <= 0 || n == null || n <= 0) {
                     invalid = true; return
                 }
-                segmentText = StringBuilder()
+                curSegBytes = b
+                curSegNum = n
+                textBuf = StringBuilder()
             }
             stack.addLast(name)
         }
 
         override fun characters(ch: CharArray, start: Int, length: Int) {
             if (invalid) return
-            if (stack.size == 4 && stack.elementAt(1) == "file" && stack.elementAt(2) == "segments" && stack.elementAt(3) == "segment") {
-                segmentText.append(ch, start, length)
+            if (stack.size == 4 && stack.elementAt(1) == "file" && (stack.elementAt(3) == "segment" || stack.elementAt(3) == "group")) {
+                if (textBuf.length + length > 2048) { invalid = true; return }
+                textBuf.append(ch, start, length)
             }
         }
 
         override fun endElement(uri: String?, localName: String?, qName: String?) {
             if (invalid || stack.isEmpty()) { invalid = true; return }
             if (stack.size == 2 && stack.elementAt(1) == "file") {
-                if (segments == 0) { invalid = true; return }
-                files++
+                if (curSegments.isEmpty()) { invalid = true; return }
+                parsedFiles += ParsedNzbFile(curPoster, curDate, curSubject, curGroups, curSegments)
+            } else if (stack.size == 4 && stack.elementAt(1) == "file" && stack.elementAt(2) == "groups" && stack.elementAt(3) == "group") {
+                val g = textBuf.toString().trim()
+                if (g.isNotEmpty() && !g.any { it.isISOControl() }) curGroups += g
             } else if (stack.size == 4 && stack.elementAt(1) == "file" && stack.elementAt(2) == "segments" && stack.elementAt(3) == "segment") {
-                val id = segmentText.toString().trim()
+                val id = textBuf.toString().trim()
                 if (id.isEmpty() || id.any { it.isWhitespace() || it.isISOControl() }) {
                     invalid = true; return
                 }
-                segments++
+                curSegments += ParsedNzbSegment(curSegBytes, curSegNum, id)
             }
             stack.removeLast()
         }
     }
 
     return try {
-        factory.newSAXParser().parse(ByteArrayInputStream(data), handler)
-        !invalid && rootSeen && stack.isEmpty() && files > 0
+        val parser = factory.newSAXParser()
+        val reader = parser.xmlReader
+        reader.contentHandler = handler
+        reader.dtdHandler = handler
+        reader.entityResolver = handler
+        val _ = runCatching { reader.setProperty("http://xml.org/sax/properties/lexical-handler", handler) }
+        val _ = runCatching { reader.setProperty("http://xml.org/sax/properties/declaration-handler", handler) }
+        reader.parse(InputSource(ByteArrayInputStream(data)))
+        if (!invalid && rootSeen && stack.isEmpty() && parsedFiles.isNotEmpty()) parsedFiles else null
     } catch (_: Exception) {
-        false
+        null
     }
 }
 
-internal fun nzbSubjects(data: ByteArray): List<String> {
-    val out = mutableListOf<String>()
-    return if (parseNzbStructure(data, out)) out else emptyList()
+private fun renderCanonicalNzb(files: List<ParsedNzbFile>): ByteArray {
+    val sb = StringBuilder(4096)
+    sb.append("""<?xml version="1.0" encoding="UTF-8"?>""")
+    sb.append('\n')
+    sb.append("""<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">""")
+    for (f in files) {
+        sb.append("\n<file poster=\"").append(escapeXml(f.poster))
+            .append("\" date=\"").append(escapeXml(f.date))
+            .append("\" subject=\"").append(escapeXml(f.subject)).append("\">")
+        if (f.groups.isNotEmpty()) {
+            sb.append("<groups>")
+            for (g in f.groups) sb.append("<group>").append(escapeXml(g)).append("</group>")
+            sb.append("</groups>")
+        }
+        sb.append("<segments>")
+        for (s in f.segments) {
+            sb.append("<segment bytes=\"").append(s.bytes)
+                .append("\" number=\"").append(s.number).append("\">")
+                .append(escapeXml(s.messageId)).append("</segment>")
+        }
+        sb.append("</segments></file>")
+    }
+    sb.append("\n</nzb>\n")
+    return sb.toString().toByteArray(StandardCharsets.UTF_8)
 }
 
-/** Sanitizes a release title into a safe downloader job/folder name (matching Yorkie's JobName). */
+private fun escapeXml(s: String): String = buildString(s.length) {
+    for (c in s) {
+        when (c) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&apos;")
+            else -> if (!c.isISOControl() || c == '\t' || c == '\n' || c == '\r') append(c)
+        }
+    }
+}
+
+internal fun nzbSubjects(data: ByteArray): List<String> =
+    parseNzbStructure(data)?.map { it.subject }.orEmpty()
+
+/** Sanitizes a release title into a safe downloader job/folder name capped at 180 UTF-8 bytes. */
 internal fun abookJobName(title: String, fallback: String): String {
     val cleaned = buildString(title.length) {
         for (c in title) {
             append(if (c == '/' || c == '\\' || c.isISOControl()) ' ' else c)
         }
     }.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").trim('.', ' ')
-    return cleaned.ifEmpty { fallback }
+    val capped = trimUtf8Bytes(cleaned, 180).trim('.', ' ')
+    return capped.ifEmpty { fallback }
+}
+
+private fun trimUtf8Bytes(s: String, maxBytes: Int): String {
+    val out = StringBuilder(minOf(s.length, maxBytes))
+    var bytes = 0
+    var i = 0
+    while (i < s.length) {
+        val cp = s.codePointAt(i)
+        val cpBytes = when {
+            cp <= 0x7F -> 1
+            cp <= 0x7FF -> 2
+            cp <= 0xFFFF -> 3
+            else -> 4
+        }
+        if (bytes + cpBytes > maxBytes) break
+        out.appendCodePoint(cp)
+        bytes += cpBytes
+        i += Character.charCount(cp)
+    }
+    return out.toString()
 }
 
 private suspend fun fetchText(http: OkHttpClient, url: String, limit: Long): String =
@@ -875,40 +1045,29 @@ private suspend fun fetchText(http: OkHttpClient, url: String, limit: Long): Str
 private suspend fun downloadNzb(http: OkHttpClient, url: String): ByteArray =
     validateAndNormalizeNzb(fetchBytes(http, url, NZB_LIMIT))
 
-private suspend fun fetchBytes(http: OkHttpClient, url: String, limit: Long): ByteArray = withContext(Dispatchers.IO) {
+private suspend fun fetchBytes(http: OkHttpClient, url: String, limit: Long): ByteArray {
     val req = Request.Builder().url(url).header("User-Agent", "DUCK").get().build()
-    try {
-        http.newCall(req).execute().use { r ->
-            if (r.code == 401 || r.code == 403) throw IndexMiss.Unauthorized()
-            if (r.code !in 200..299) throw IndexMiss.Unavailable()
-            readBounded(r.body.byteStream(), limit)
+    return try {
+        val r = http.newCall(req).awaitResponse()
+        withContext(Dispatchers.IO) {
+            r.use { resp ->
+                if (resp.code == 401 || resp.code == 403) throw IndexMiss.Unauthorized()
+                if (resp.code !in 200..299) throw IndexMiss.Unavailable()
+                readBoundedBytes(resp.body.byteStream(), limit)
+            }
         }
     } catch (e: IndexMiss) {
         throw e
-    } catch (_: java.net.SocketTimeoutException) {
+    } catch (_: SocketTimeoutException) {
         throw IndexMiss.TimedOut()
     } catch (_: IOException) {
         throw IndexMiss.Unavailable()
     }
 }
 
-private fun readBounded(stream: java.io.InputStream, limit: Long): ByteArray {
-    val out = java.io.ByteArrayOutputStream()
-    val buf = ByteArray(16384)
-    var total = 0L
-    while (true) {
-        val n = stream.read(buf)
-        if (n < 0) break
-        total += n
-        if (total > limit) throw IOException("Response exceeded $limit bytes")
-        out.write(buf, 0, n)
-    }
-    return out.toByteArray()
-}
-
 private fun stripTags(html: String): String = html.replace(Regex("<[^>]*>"), " ")
 
-private fun unescapeHtml(s: String): String = s
+internal fun unescapeHtml(s: String): String = s
     .replace("&quot;", "\"")
     .replace("&apos;", "'")
     .replace("&#39;", "'")
@@ -916,7 +1075,12 @@ private fun unescapeHtml(s: String): String = s
     .replace("&lt;", "<")
     .replace("&gt;", ">")
     .replace("&nbsp;", " ")
-    .replace(Regex("&#(\\d+);")) { m -> m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value }
+    .replace(Regex("&#x([0-9a-fA-F]{1,6});")) { m ->
+        m.groupValues[1].toIntOrNull(16)?.takeIf { Character.isValidCodePoint(it) }?.let { String(Character.toChars(it)) } ?: m.value
+    }
+    .replace(Regex("&#(\\d{1,7});")) { m ->
+        m.groupValues[1].toIntOrNull()?.takeIf { Character.isValidCodePoint(it) }?.let { String(Character.toChars(it)) } ?: m.value
+    }
     .replace("&amp;", "&")
 
 private fun cleanText(raw: String, maxChars: Int): String {
@@ -928,11 +1092,12 @@ private fun cleanText(raw: String, maxChars: Int): String {
     return if (stripped.length > maxChars) stripped.take(maxChars).trimEnd() else stripped
 }
 
-private fun safeCoverUrl(raw: String): String {
+/** Only accepts external HTTPS cover URLs (blocks cleartext HTTP and local/private SSRF hosts). */
+internal fun safeCoverUrl(raw: String): String {
     val clean = raw.trim()
     if (clean.isEmpty()) return ""
     val u = clean.toHttpUrlOrNull() ?: return ""
-    if ((u.scheme != "https" && u.scheme != "http") || u.host.isEmpty() || u.username.isNotEmpty() || u.password.isNotEmpty()) return ""
+    if (!u.isHttps || u.host.isEmpty() || u.username.isNotEmpty() || u.password.isNotEmpty() || isLocalOrPrivateHost(u.host)) return ""
     return u.newBuilder().fragment(null).build().toString()
 }
 

@@ -80,7 +80,7 @@ fun filterTorrents(all: List<Torrent>, filter: String, group: String, query: Str
 }
 
 suspend fun Api.version(): String = text("app/version")
-suspend fun Api.torrents(filter: String = "all"): List<Torrent> = get("torrents/info?filter=$filter&sort=added_on&reverse=true")
+suspend fun Api.torrents(filter: String = "all", sort: String = "added_on", limit: Int = 0): List<Torrent> = get("torrents/info?filter=$filter&sort=$sort&reverse=true" + if (limit > 0) "&limit=$limit" else "")
 suspend fun Api.torrentCategories(): List<String> = get<JsonObject>("torrents/categories").keys.sorted()
 suspend fun Api.torrent(action: String, t: Torrent, vararg more: Pair<String, String>) { form("torrents/$action", "hashes" to t.hash, *more) }
 

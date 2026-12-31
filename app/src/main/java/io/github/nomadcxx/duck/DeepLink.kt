@@ -32,6 +32,7 @@ fun parseDeepLink(raw: String?): DeepLink? {
             "torrents" -> DeepLink.OpenTab(Tab.Torrents)
             "library" -> DeepLink.OpenTab(Tab.Library)
             "calendar" -> DeepLink.OpenTab(Tab.Library, libraryTab = COMING)
+            "arriving" -> DeepLink.OpenTab(Tab.Library, libraryTab = "On the way")
             "shows" -> DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Sonarr.many)
             "movies" -> DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Radarr.many)
             "services" -> DeepLink.OpenTab(Tab.Services)

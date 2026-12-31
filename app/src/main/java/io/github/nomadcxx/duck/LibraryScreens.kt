@@ -8,13 +8,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -53,7 +54,7 @@ fun Library(m: DuckModel, kinds: List<Kind>, selected: String, choose: (String) 
     val tabs = kinds.map { it.many } + pages
     val tab = selected.takeIf { it in tabs } ?: tabs.first()
     val kind = kinds.find { it.many == tab }
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) {
+    Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 2.dp), Arrangement.spacedBy(8.dp)) {
         tabs.forEach { t -> Chip(t, t == tab, slim = true) { choose(t) } }
     }
     if (kind == null) { when (tab) { "Wanted" -> Wanted(m, kinds); "On the way" -> Arriving(m, kinds, show); "History" -> LibraryHistory(m, kinds); "Collections" -> Collections(m); else -> Coming(m, kinds) }; return }
@@ -75,7 +76,7 @@ fun Library(m: DuckModel, kinds: List<Kind>, selected: String, choose: (String) 
                     OutlinedTextField(words, { words = it }, Modifier.weight(1f), placeholder = { Text("Filter ${all.size} ${kind.many.lowercase()}") }, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
                     Square(Icons.tune, "Sort") { sorting = true }
                 }
-                Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) { (listOf("All", "Missing", "Complete") + (if (kind == Kind.Sonarr) listOf("Running", "Ended") else emptyList()) + "Not monitored").forEach { f -> Chip(f, f == filter) { filter = f } } }
+                Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(), Arrangement.spacedBy(8.dp)) { (listOf("All", "Missing", "Complete") + (if (kind == Kind.Sonarr) listOf("Running", "Ended") else emptyList()) + "Not monitored").forEach { f -> Chip(f, f == filter) { filter = f } } }
             }
         }
         items(shown, { it.id }) { t ->
@@ -106,28 +107,50 @@ fun CalendarMark(kind: Kind) {
 
 @Composable
 private fun Coming(m: DuckModel, available: List<Kind>) {
+    val p = LocalPalette.current
     val month = m.layout.month
     var only by rememberSaveable { mutableStateOf<Kind?>(null) }
     val kinds = available.filter { only == null || it == only }.ifEmpty { available }
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-        Chip("List", !month) { m.arrange(m.layout.copy(month = false)) }
-        Chip("Month", month) { m.arrange(m.layout.copy(month = true)) }
+        Row(Modifier.selectableGroup(), Arrangement.spacedBy(8.dp)) {
+            Chip("List", !month) { m.arrange(m.layout.copy(month = false)) }
+            Chip("Month", month) { m.arrange(m.layout.copy(month = true)) }
+        }
         VerticalDivider(Modifier.height(24.dp))
-        if (available.size == 1) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) { CalendarMark(available[0]); Text(available[0].many, color = LocalPalette.current.text2, style = Type.small) } else available.forEach { k ->
+        if (available.size == 1) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) { CalendarMark(available[0]); Text(available[0].many, color = p.text2, style = Type.small) } else available.forEach { k ->
             FilterChip(only == k, { only = if (only == k) null else k }, { Text(k.many, style = Type.label) },
                 leadingIcon = { CalendarMark(k) }, modifier = Modifier.heightIn(min = 48.dp))
         }
     }
     if (month) { Month(m, kinds); return }
     val today = LocalDate.now()
-    val read = load(kinds, today) { coming(kinds.mapNotNull { m.api(it) }, today.minusDays(7), today.plusDays(28)).groupBy { it.day } }
-    val days = read.value
-    if (days == null) { Waiting(read, "Reading the calendar"); return }
-    if (days.isEmpty()) { Empty("Nothing coming up", "No releases in this view for the next four weeks."); return }
+    val read = load(kinds, today) {
+        val apis = kinds.mapNotNull { m.api(it) }
+        val (items, problems) = comingIsolated(apis, today.minusDays(7), today.plusDays(28))
+        if (items.isEmpty() && apis.isNotEmpty() && problems.size == apis.size) throw Unreachable(problems.first())
+        items.groupBy { it.day } to problems
+    }
+    val result = read.value
+    if (result == null) { Waiting(read, "Reading the calendar"); return }
+    val (days, warnings) = result
+    if (days.isEmpty() && warnings.isEmpty()) { Empty("Nothing coming up", "No releases in this view for the next four weeks."); return }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+        warnings.forEachIndexed { idx, w ->
+            item("warn:$idx") {
+                Row(
+                    Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.goldBg).padding(14.dp, 10.dp),
+                    Arrangement.spacedBy(10.dp),
+                    Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.warn, null, Modifier.size(18.dp), p.gold)
+                    Text(w, Modifier.weight(1f), p.onGold, style = Type.small)
+                }
+            }
+        }
+        if (days.isEmpty()) item("empty") { Empty("Nothing coming up", "No releases in this view for the next four weeks.") }
         days.forEach { (d, list) ->
             item("d$d") { Section(if (d == today.plusDays(1)) "Tomorrow" else day(d.atTime(12, 0).atZone(ZoneId.systemDefault()).toEpochSecond()), count(list.size)) }
-            itemsIndexed(list) { n, x ->
+            itemsIndexed(list, { idx, x -> "${x.place.kind}:${x.place.id}:${x.day}:$idx" }) { n, x ->
                 GroupedRow(n, list.size) {
                     DatedRow(m, x)
                 }
@@ -182,9 +205,14 @@ fun TitlePage(m: DuckModel, kind: Kind, id: Long) {
                 Pill(if (kind == Kind.Sonarr) "Search for missing" else "Search", Modifier.weight(1f), main = true, enabled = !m.busy) { change("${kind.label} is searching") { searchTitle(id) } }
                 if (kind == Kind.Radarr) Pill("Pick a release", Modifier.weight(1f)) { m.open(Place.Releases(Hunt(kind, t.title, "movieId=$id"))) }
             }
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(14.dp))
+                    .toggleable(value = t.monitored, enabled = !m.busy, role = Role.Switch) { monitor(it) }
+                    .heightIn(min = 48.dp).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text("Monitored", Modifier.weight(1f), p.text, style = Type.title)
-                Switch(t.monitored, { monitor(it) }, enabled = !m.busy)
+                Switch(t.monitored, onCheckedChange = null, enabled = !m.busy)
             }
             if (t.overview.isNotEmpty()) Text(t.overview, Modifier.padding(top = 8.dp), p.text2, style = Type.body)
         }
@@ -264,7 +292,7 @@ fun ReleasesPage(m: DuckModel, hunt: Hunt) {
     var words by rememberSaveable { mutableStateOf("") }
     var fit by rememberSaveable { mutableStateOf(false) }
     val torrents = all.any { it.protocol == "torrent" }
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) { ReleaseOrder.entries.filter { it != ReleaseOrder.Seeders || torrents }.forEach { o -> Chip(o.label, o == order) { order = o } } }
+    Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) { ReleaseOrder.entries.filter { it != ReleaseOrder.Seeders || torrents }.forEach { o -> Chip(o.label, o == order) { order = o } } }
     Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
         OutlinedTextField(words, { words = it }, Modifier.weight(1f), placeholder = { Text(if (all.size == 1) "Filter 1 release" else "Filter ${all.size} releases") }, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
         Toggle("Only good", fit) { fit = !fit }
@@ -272,7 +300,7 @@ fun ReleasesPage(m: DuckModel, hunt: Hunt) {
     val shown = remember(all, order, words, fit) { all.filter { (!fit || !it.rejected) && words.trim().split(' ').all { w -> it.title.contains(w, true) || it.indexer.contains(w, true) } }.inOrder(order) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         if (shown.isEmpty()) item { Empty("Nothing matches", "Change the filter to see the rest.") }
-        itemsIndexed(shown) { n, r ->
+        itemsIndexed(shown, { idx, r -> "${r.guid.ifEmpty { r.title }}:$idx" }) { n, r ->
             GroupedRow(n, shown.size) {
                 Column(Modifier.fillMaxWidth().clickable(role = Role.Button) { picked = r }.padding(16.dp, 12.dp), Arrangement.spacedBy(4.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -320,7 +348,7 @@ fun FindPage(m: DuckModel, place: Place.Find) {
     }
     PageTop(m, "Add to ${kind.label}", kind)
     if (m.has(Kind.Sonarr) && m.has(Kind.Radarr)) {
-        Row(Modifier.padding(16.dp, 6.dp), Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.padding(16.dp, 6.dp).selectableGroup(), Arrangement.spacedBy(8.dp)) {
             listOf(Kind.Sonarr, Kind.Radarr).forEach { k ->
                 Chip(k.many, k == kind, Modifier.weight(1f)) { place.kind = k; ask() }
             }
@@ -341,7 +369,7 @@ fun FindPage(m: DuckModel, place: Place.Find) {
     if (found == null) { Waiting(read, "Searching ${kind.label}"); return }
     if (found.isEmpty()) { Empty("Nothing found", "Check the spelling or try fewer words."); return }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp)) {
-        itemsIndexed(found) { n, f ->
+        itemsIndexed(found, { idx, f -> "${f.kind}:${f.title.externalId(f.kind)}:${f.title.title}:$idx" }) { n, f ->
             val t = f.title
             val owned = m.libraryId(f) != null
             GroupedRow(n, found.size) {

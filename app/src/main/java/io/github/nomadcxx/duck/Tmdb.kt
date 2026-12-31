@@ -7,7 +7,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.time.LocalDate
@@ -58,7 +57,7 @@ fun tmdbPicture(path: String, size: String) = if (path.isEmpty()) "" else "https
 
 /** TMDB's lists, asked with the owner's own key. It is told nothing about the library. */
 class Tmdb(private val key: String, private val base: HttpUrl = "https://api.themoviedb.org/3/".toHttpUrl(), private val region: String = Locale.getDefault().country.ifEmpty { "US" }) {
-    private val http = OkHttpClient.Builder().followRedirects(false).connectTimeout(6, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val http = SharedHttp.base.newBuilder().connectTimeout(6, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
 
     suspend fun check() { read<TmdbNames>("genre/movie/list") }
     suspend fun page(path: String, kind: Kind, page: Int): Pair<List<Pick>, Boolean> = read<TmdbPage>("$path${if ('?' in path) '&' else '?'}page=$page").let { r ->
@@ -85,16 +84,19 @@ class Tmdb(private val key: String, private val base: HttpUrl = "https://api.the
     fun ofGenre(kind: Kind, id: Long) = "discover/${kind.tmdb}?sort_by=popularity.desc&with_genres=$id"
     fun streamingOn(kind: Kind, id: Long) = "discover/${kind.tmdb}?sort_by=popularity.desc&watch_region=$region&with_watch_monetization_types=flatrate&with_watch_providers=$id"
 
-    private suspend inline fun <reified T> read(path: String): T = withContext(Dispatchers.IO) {
+    private suspend inline fun <reified T> read(path: String): T {
         val url = base.resolve(path)!!.newBuilder()
         val request = Request.Builder()
         // TMDB hands out two kinds of key: a short one for the address and a long one for a header.
         if (key.length > 40) request.header("Authorization", "Bearer $key") else url.addQueryParameter("api_key", key)
-        try {
-            http.newCall(request.url(url.build()).build()).execute().use { r ->
-                if (r.code == 401) throw Refused(401, "TMDB did not accept the key.")
-                if (!r.isSuccessful) throw Unreachable("TMDB answered with error ${r.code}.")
-                json.decodeFromString<T>(r.body.string())
+        return try {
+            val r = http.newCall(request.url(url.build()).build()).awaitResponse()
+            withContext(Dispatchers.IO) {
+                r.use { resp ->
+                    if (resp.code == 401) throw Refused(401, "TMDB did not accept the key.")
+                    if (!resp.isSuccessful) throw Unreachable("TMDB answered with error ${resp.code}.")
+                    json.decodeFromString<T>(readBoundedText(resp.body.byteStream(), 8L shl 20))
+                }
             }
         } catch (_: IOException) { throw Unreachable("TMDB did not answer.")
         } catch (_: SerializationException) { throw Unreachable("TMDB answered with something DUCK does not understand.") }

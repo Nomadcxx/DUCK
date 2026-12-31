@@ -1,8 +1,12 @@
 package io.github.nomadcxx.duck
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import java.io.File
 import java.io.IOException
+import java.security.ProviderException
+import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 
 /** Something to add, with every choice made for it. */
 class Parcel(
@@ -21,7 +25,7 @@ fun linkName(link: String): String {
 }
 
 /** The service was out of reach before [rest] was sent, so sending it later cannot add it twice. */
-class Undelivered(val rest: Parcel) : Exception()
+class Undelivered(val rest: Parcel, val partialError: String = "") : Exception()
 
 suspend fun Api.deliver(p: Parcel) {
     if (kind == Kind.QBittorrent) { try { addTorrent(p.link, p.files, p.name, p.category, p.tags, p.paused) } catch (_: NotReached) { throw Undelivered(p) }; return }
@@ -35,7 +39,10 @@ suspend fun Api.deliver(p: Parcel) {
         // One refused file should not stop the others.
         try { addNzb(f.name, f.data, if (n == 1) p.name else own, if (n == 1) p.password else locked.ifEmpty { p.password }, p.category, p.priority) }
         catch (e: Refused) { missed++; why = e.message.orEmpty() }
-        catch (_: NotReached) { throw Undelivered(p.with(p.files.drop(at))) }
+        catch (_: NotReached) {
+            val note = if (missed > 0) "$missed file${if (missed == 1) "" else "s"} refused ($why). Remaining items saved." else ""
+            throw Undelivered(p.with(p.files.drop(at)), note)
+        }
     }
     if (missed > 0) throw Refused(400, if (n == 1) why else "$missed of $n NZBs were not added. $why")
 }
@@ -64,14 +71,35 @@ class Outbox(private val dir: File, private val seal: (String) -> String, privat
     // Written beside the old one first, so being closed halfway loses nothing.
     private fun note(at: File, p: Parcel, why: String) = File(at, "new").apply { writeText(seal(json.encodeToString(Note(p.kind, p.link, p.files.map { it.name }, p.name, p.password, p.category, p.priority, p.tags, p.paused, why)))) }.renameTo(File(at, "note")).let { if (!it) throw IOException() }
 
-    fun all(): List<Kept> = dir.listFiles().orEmpty().filter { it.isDirectory }.sortedBy { it.name }.mapNotNull { d ->
-        if (d.name.endsWith(".part") || !File(d, "note").exists()) { d.deleteRecursively(); return@mapNotNull null }
-        try {
-            val n = json.decodeFromString<Note>(open(File(d, "note").readText()))
-            Kept(d.name, Parcel(n.kind, n.link, n.files.mapIndexed { i, name -> Taken(name, File(d, "$i").readBytes()) }, n.name, n.password, n.category, n.priority, n.tags, n.paused), n.why)
-        } catch (_: IOException) { null
-        // Unreadable, for example after the phone's keys were reset. It cannot be sent any more.
-        } catch (_: Exception) { d.deleteRecursively(); null }
+    fun all(): List<Kept> {
+        val cutoff = System.currentTimeMillis() - 60_000L
+        return dir.listFiles().orEmpty().filter { it.isDirectory }.sortedBy { it.name }.mapNotNull { d ->
+            if (d.name.endsWith(".part")) {
+                if (d.lastModified() < cutoff) d.deleteRecursively()
+                return@mapNotNull null
+            }
+            if (!File(d, "note").exists()) {
+                if (d.lastModified() < cutoff) d.deleteRecursively()
+                return@mapNotNull null
+            }
+            try {
+                val n = json.decodeFromString<Note>(open(File(d, "note").readText()))
+                Kept(d.name, Parcel(n.kind, n.link, n.files.mapIndexed { i, name -> Taken(name, File(d, "$i").readBytes()) }, n.name, n.password, n.category, n.priority, n.tags, n.paused), n.why)
+            } catch (_: IOException) {
+                null
+            } catch (_: ProviderException) {
+                // Transient Keystore/TEE failure: leave queued parcel intact on disk.
+                null
+            } catch (_: AEADBadTagException) {
+                d.deleteRecursively(); null
+            } catch (_: BadPaddingException) {
+                d.deleteRecursively(); null
+            } catch (_: SerializationException) {
+                d.deleteRecursively(); null
+            } catch (_: IllegalArgumentException) {
+                d.deleteRecursively(); null
+            }
+        }
     }
 
     fun mark(k: Kept, why: String): Kept { note(File(dir, k.id), k.parcel, why); return Kept(k.id, k.parcel, why) }

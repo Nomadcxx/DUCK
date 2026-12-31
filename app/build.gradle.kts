@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.nomadcxx.duck"
         minSdk = 33
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.4.1"
         // -PtestApp builds a second app beside the real one, for trying things on throwaway servers.
         if (project.hasProperty("testApp")) applicationIdSuffix = ".test"
     }
@@ -32,7 +32,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // Prefer CI release keystore when provided; otherwise local debug key so updates install cleanly unless -PunsignedRelease is set.
             val envRelease = signingConfigs.findByName("release")
             if (envRelease != null) signingConfig = envRelease

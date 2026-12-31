@@ -4,36 +4,27 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import kotlinx.coroutines.launch
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
-import coil3.compose.AsyncImage
-import coil3.network.NetworkHeaders
-import coil3.network.httpHeaders
-import coil3.request.ImageRequest
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -43,11 +34,21 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import coil3.network.NetworkHeaders
+import coil3.network.httpHeaders
+import coil3.request.ImageRequest
+import kotlinx.coroutines.launch
 
 /** Three steps: download, unpack, library. The words beside it always say the same thing. */
 @Composable
@@ -149,17 +150,24 @@ fun Pill(text: String, modifier: Modifier = Modifier, main: Boolean = false, ena
     Button(onClick, modifier.heightIn(min = 48.dp), enabled, colors = colors, contentPadding = PaddingValues(20.dp, 12.dp)) { Text(text, style = Type.label, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
 }
 
+/** Compact visual icon button that always maintains an accessible >= 48dp touch hit target. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun Square(icon: ImageVector, label: String, main: Boolean = false, plain: Boolean = false, size: Dp = 48.dp, onHold: (() -> Unit)? = null, onClick: () -> Unit) {
     val p = LocalPalette.current
     val radius = if (size <= 40.dp) 12.dp else 16.dp
     val iconSize = if (size <= 40.dp) 19.dp else 24.dp
+    val touch = maxOf(size, 48.dp)
     Box(
-        Modifier.size(size).clip(RoundedCornerShape(radius)).background(if (main) p.orange else if (plain) Color.Transparent else p.high)
+        Modifier.size(touch).clip(RoundedCornerShape(radius))
             .combinedClickable(role = Role.Button, onClickLabel = label, onLongClickLabel = if (onHold != null) "More choices" else null, onLongClick = onHold, onClick = onClick),
         Alignment.Center,
-    ) { Icon(icon, label, Modifier.size(iconSize), tint = if (main) p.onOrange else p.text) }
+    ) {
+        Box(
+            Modifier.size(size).clip(RoundedCornerShape(radius)).background(if (main) p.orange else if (plain) Color.Transparent else p.high),
+            Alignment.Center,
+        ) { Icon(icon, label, Modifier.size(iconSize), tint = if (main) p.onOrange else p.text) }
+    }
 }
 
 @Composable
@@ -175,11 +183,19 @@ fun SheetRow(icon: ImageVector, label: String, value: String = "", danger: Boole
     }
 }
 
-/** One of a few choices side by side. */
+/** One of a few choices side by side. Keeps a >= 48dp touch target even when visually slim. */
 @Composable
-fun Chip(text: String, on: Boolean, modifier: Modifier = Modifier, tight: Boolean = false, slim: Boolean = false, pick: () -> Unit) {
+fun Chip(
+    text: String,
+    on: Boolean,
+    modifier: Modifier = Modifier,
+    tight: Boolean = false,
+    slim: Boolean = false,
+    role: Role = Role.RadioButton,
+    pick: () -> Unit,
+) {
     val p = LocalPalette.current
-    val minHeight = if (slim) 36.dp else 48.dp
+    val visualHeight = if (slim) 36.dp else 48.dp
     val radius = if (slim) 11.dp else 14.dp
     val hPad = when {
         tight && slim -> 6.dp
@@ -188,11 +204,31 @@ fun Chip(text: String, on: Boolean, modifier: Modifier = Modifier, tight: Boolea
         else -> 16.dp
     }
     val textStyle = if (slim) Type.label.copy(fontSize = 13.sp, lineHeight = 17.sp) else Type.label
+    val interactive = if (role == Role.RadioButton) {
+        Modifier.selectable(on, role = Role.RadioButton, onClick = pick)
+    } else {
+        Modifier.clickable(role = role, onClick = pick)
+    }
     Box(
-        modifier.heightIn(min = minHeight).clip(RoundedCornerShape(radius)).background(if (on) p.tint else p.high)
-            .selectable(on, role = Role.RadioButton, onClick = pick).padding(horizontal = hPad),
+        modifier
+            .heightIn(min = 48.dp)
+            .then(interactive)
+            .padding(vertical = if (slim) 6.dp else 0.dp)
+            .heightIn(min = visualHeight)
+            .clip(RoundedCornerShape(radius))
+            .background(if (on) p.tint else p.high)
+            .padding(horizontal = hPad, vertical = 4.dp),
         Alignment.Center,
-    ) { Text(text, color = if (on) p.onTint else p.text2, style = textStyle, textAlign = androidx.compose.ui.text.style.TextAlign.Center, maxLines = 1) }
+    ) {
+        Text(
+            text,
+            color = if (on) p.onTint else p.text2,
+            style = textStyle,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 /** Something that can be on or off beside others, such as a tag. */
@@ -208,7 +244,7 @@ fun Flow(content: @Composable () -> Unit) = FlowRow(Modifier.fillMaxWidth(), Arr
 @Composable
 fun Picks(title: String, choices: List<Pair<String, String>>, on: String, pick: (String) -> Unit) {
     Text(title, Modifier.padding(start = 6.dp, top = 14.dp, bottom = 8.dp), LocalPalette.current.text, style = Type.section)
-    FlowRow(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Arrangement.spacedBy(8.dp)) { choices.forEach { (value, text) -> Chip(text, value == on) { pick(value) } } }
+    FlowRow(Modifier.fillMaxWidth().selectableGroup(), Arrangement.spacedBy(8.dp), Arrangement.spacedBy(8.dp)) { choices.forEach { (value, text) -> Chip(text, value == on) { pick(value) } } }
 }
 
 /** One of a list of choices. */
@@ -229,7 +265,7 @@ fun Tick(text: String, on: Boolean, change: (Boolean) -> Unit) = Row(
 
 /** A page's top line: back, a title, and what can be done with it. */
 @Composable
-fun PageTop(m: DuckModel, title: String, of: Kind? = null, actions: @Composable RowScope.() -> Unit = {}) = Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+fun PageTop(m: DuckModel, title: String, of: Kind? = null, actions: @Composable RowScope.() -> Unit = {}) = Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
     Square(Icons.back, "Back", plain = true, size = 40.dp) { m.back() }
     if (of != null) Mark(of, 28.dp)
     Text(title, Modifier.weight(1f).padding(horizontal = 6.dp).semantics { heading() }, LocalPalette.current.text, style = Type.heading.copy(fontSize = 20.sp, lineHeight = 25.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -239,10 +275,11 @@ fun PageTop(m: DuckModel, title: String, of: Kind? = null, actions: @Composable 
 /** The poster of a show or movie, or a plain tile when there is none. */
 @Composable
 fun Cover(m: DuckModel, of: Place.OfTitle?, category: String, width: Dp = 46.dp, height: Dp = 66.dp) {
-    val at = of?.let { m.api(it.kind)?.picture("mediacover/${it.id}/poster-${if (width > 60.dp) 500 else 250}.jpg") }
+    val api = of?.let { m.api(it.kind) }
+    val at = of?.let { api?.picture("mediacover/${it.id}/poster-${if (width > 60.dp) 500 else 250}.jpg") }
     // The link's route is read so the picture is asked for again once the service has been found.
     if (at == null || m.links[of.kind]?.route == null) { Tile(category, width, height); return }
-    Poster(at.first, at.second, "${of.kind}/${of.id}/${width > 60.dp}", category, Modifier.size(width, height))
+    Poster(at.first, at.second, "${of.kind}/${api?.hostKey.orEmpty()}/${of.id}/${width > 60.dp}", category, Modifier.size(width, height))
 }
 
 /** [key] holds the headers for it and goes only to the service itself; pictures from elsewhere are asked for without one. */
@@ -250,7 +287,7 @@ fun Cover(m: DuckModel, of: Place.OfTitle?, category: String, width: Dp = 46.dp,
 fun Poster(url: String, key: Map<String, String>?, name: String, category: String, modifier: Modifier = Modifier) {
     val p = LocalPalette.current
     val context = LocalContext.current
-    val request = remember(url, name) {
+    val request = remember(url, name, key) {
         ImageRequest.Builder(context).data(url).memoryCacheKey(name).diskCacheKey(name)
             .apply { if (key != null) httpHeaders(NetworkHeaders.Builder().apply { key.forEach { (n, v) -> set(n, v) } }.build()) }.build()
     }
@@ -267,7 +304,7 @@ fun Behind(url: String, key: Map<String, String>?, name: String, content: @Compo
     val p = LocalPalette.current
     val context = LocalContext.current
     if (url.isNotEmpty()) Box(Modifier.fillMaxWidth().height(280.dp).clearAndSetSemantics {}) {
-        val request = remember(url, name) {
+        val request = remember(url, name, key) {
             ImageRequest.Builder(context).data(url).memoryCacheKey(name).diskCacheKey(name).apply { if (key != null) httpHeaders(NetworkHeaders.Builder().apply { key.forEach { (n, v) -> set(n, v) } }.build()) }.build()
         }
         AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -293,7 +330,10 @@ fun <T : Any> load(vararg keys: Any?, block: suspend () -> T?): Loaded<T> {
     var round by remember { mutableIntStateOf(0) }
     var value by remember(*keys) { mutableStateOf<T?>(null) }
     var problem by remember(*keys) { mutableStateOf<String?>(null) }
-    LaunchedEffect(*keys, round) { problem = attempt { value = block() } }
+    LaunchedEffect(*keys, round) {
+        problem = null
+        problem = attempt { value = block() }
+    }
     return Loaded(value, problem) { round++ }
 }
 

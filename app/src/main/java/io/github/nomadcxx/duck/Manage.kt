@@ -1,16 +1,20 @@
 package io.github.nomadcxx.duck
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.PersistableBundle
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,14 +26,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
@@ -57,9 +65,9 @@ private fun Limit(title: String, now: Long, set: (Long) -> Unit) {
     var asking by remember { mutableStateOf(false) }
     fun name(v: Long) = if (v == 0L) "No limit" else "${size(v)}/s"
     SheetRow(Icons.tune, title, name(now)) { open = !open }
-    if (open) FlowRow(Modifier.padding(start = 6.dp, bottom = 8.dp), Arrangement.spacedBy(8.dp), Arrangement.spacedBy(8.dp)) {
+    if (open) FlowRow(Modifier.padding(start = 6.dp, bottom = 8.dp).selectableGroup(), Arrangement.spacedBy(8.dp), Arrangement.spacedBy(8.dp)) {
         listOf(0L, 1 * MB, 5 * MB, 10 * MB, 25 * MB, 50 * MB).forEach { v -> Chip(if (v == 0L) "No limit" else "${v / MB} MiB/s", v == now) { open = false; set(v) } }
-        Chip("Other", false) { asking = true }
+        Chip("Other", false, role = Role.Button) { asking = true }
     }
     if (asking) Ask(title, "MiB a second", "Set", "", close = { asking = false }) { speedFrom(it)?.let { v -> open = false; set(v) } }
 }
@@ -129,11 +137,11 @@ fun OrderPage(m: DuckModel) {
         itemsIndexed(list, { _, i -> i.id }) { n, i ->
             val mine = held == i.id
             Box(Modifier.zIndex(if (mine) 1f else 0f).graphicsLayer { translationY = if (mine) pull else 0f }) { GroupedRow(if (mine) 0 else n, if (mine) 1 else list.size) {
-                Row(Modifier.fillMaxWidth().height(64.dp).background(if (mine) p.tint else androidx.compose.ui.graphics.Color.Transparent).padding(start = 16.dp).semantics {
+                Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).background(if (mine) p.tint else androidx.compose.ui.graphics.Color.Transparent).padding(start = 16.dp, top = 8.dp, bottom = 8.dp).semantics {
                     customActions = listOf(CustomAccessibilityAction("Move up") { nudge(i.id, -1) }, CustomAccessibilityAction("Move down") { nudge(i.id, 1) })
                 }, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) { Text(i.title, color = if (mine) p.onTint else p.text, style = Type.title, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(if (waits(n)) "${priorityName(i.priority)} priority, ${size(i.bytes)}" else "Being worked on", color = p.text2, style = Type.small) }
-                    if (waits(n)) Box(Modifier.size(56.dp, 64.dp).pointerInput(i.id) {
+                    if (waits(n)) Box(Modifier.sizeIn(minWidth = 56.dp, minHeight = 64.dp).pointerInput(i.id) {
                         fun end() { val at = list.indexOfFirst { it.id == i.id }; held = null; pull = 0f; if (at >= 0 && at != from) send(i.id, at) }
                         detectDragGestures({ held = i.id; pull = 0f; from = list.indexOfFirst { it.id == i.id } }, ::end, ::end) { change, by ->
                             change.consume(); pull += by.y
@@ -173,9 +181,18 @@ private fun Tracker.says() = when (status) { 0 -> "Turned off"; 1 -> "Not contac
 fun TorrentPage(m: DuckModel, hash: String) {
     val p = LocalPalette.current
     val api = m.api(Kind.QBittorrent)
+    val owner = LocalLifecycleOwner.current
     var tick by remember { mutableIntStateOf(0) }
     var gone by remember { mutableStateOf(false) }
-    LaunchedEffect(gone) { while (!gone) { kotlinx.coroutines.delay(5000); tick++ } }
+    LaunchedEffect(owner, gone) {
+        if (gone) return@LaunchedEffect
+        owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (!gone) {
+                delay(5_000)
+                tick++
+            }
+        }
+    }
     var part by rememberSaveable { mutableStateOf("Files") }
     val read = load(hash, tick, m.changes) { api?.get<List<Torrent>>("torrents/info?hashes=$hash")?.firstOrNull() ?: throw Unreachable("That torrent is no longer in qBittorrent.") }
     val files = load(hash, tick, m.changes) { api?.get<List<TorrentFile>>("torrents/files?hash=$hash") }
@@ -195,13 +212,21 @@ fun TorrentPage(m: DuckModel, hash: String) {
                 Text("${t.says()}. ${size(t.size)}, ${t.seeds} seeding, ratio ${"%.2f".format(t.ratio)}.", color = if (t.broken) p.badText else p.text2, style = Type.body)
                 Text("In ${t.folder}", Modifier.padding(top = 4.dp), p.text2, style = Type.small)
             }
-            Row(Modifier.padding(16.dp, 8.dp), Arrangement.spacedBy(8.dp)) { listOf("Files", "Trackers", "Peers").forEach { x -> Chip(x, x == part, Modifier.weight(1f)) { part = x } } }
+            Row(Modifier.padding(16.dp, 8.dp).selectableGroup(), Arrangement.spacedBy(8.dp)) { listOf("Files", "Trackers", "Peers").forEach { x -> Chip(x, x == part, Modifier.weight(1f)) { part = x } } }
         }
         when (part) {
             "Files" -> if (f == null) item { Waiting(files, "Reading the files") } else itemsIndexed(f, { _, x -> x.index }) { n, x ->
                 val on = x.priority > 0
                 GroupedRow(n, f.size) {
-                    Row(Modifier.fillMaxWidth().clickable(enabled = !m.busy, onClickLabel = if (on) "Leave this file out" else "Download this file", role = Role.Checkbox) { m.act(Kind.QBittorrent, null) { form("torrents/filePrio", "hash" to hash, "id" to "${x.index}", "priority" to if (on) "0" else "1") } }.heightIn(min = 56.dp).padding(14.dp, 8.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .toggleable(value = on, enabled = !m.busy, role = Role.Checkbox) { want ->
+                                m.act(Kind.QBittorrent, null) { form("torrents/filePrio", "hash" to hash, "id" to "${x.index}", "priority" to if (want) "1" else "0") }
+                            }
+                            .heightIn(min = 56.dp).padding(14.dp, 8.dp),
+                        Arrangement.spacedBy(12.dp),
+                        Alignment.CenterVertically,
+                    ) {
                         Checkbox(on, null)
                         Column(Modifier.weight(1f)) {
                             Text(x.name.substringAfterLast('/'), color = if (on) p.text else p.text2, style = Type.body, maxLines = 2, overflow = TextOverflow.MiddleEllipsis)
@@ -211,7 +236,7 @@ fun TorrentPage(m: DuckModel, hash: String) {
                 }
             }
             "Trackers" -> if (tr == null) item { Waiting(trackers, "Reading the trackers") } else {
-                itemsIndexed(tr) { n, x -> GroupedRow(n, tr.size) { Column(Modifier.padding(16.dp, 12.dp)) {
+                itemsIndexed(tr, { idx, x -> "tr:$idx:${x.url}" }) { n, x -> GroupedRow(n, tr.size) { Column(Modifier.padding(16.dp, 12.dp)) {
                     // The rest of the address can hold the owner's private key.
                     Text(x.url.substringAfter("://").substringBefore('/').substringBefore(':'), color = p.text, style = Type.title)
                     Text("${x.says()}, ${x.seeds} seeding, ${x.leeches} downloading", color = if (x.status == 4) p.badText else p.text2, style = Type.small)
@@ -219,7 +244,7 @@ fun TorrentPage(m: DuckModel, hash: String) {
                 item { Column(Modifier.padding(16.dp, 10.dp)) { if (tr.isEmpty()) Text("This torrent has no trackers. It finds others by itself.", Modifier.padding(6.dp), p.text2, style = Type.body) else Pill("Ask the trackers again", Modifier.fillMaxWidth()) { m.act(Kind.QBittorrent, "Asking the trackers") { torrent("reannounce", t) } } } }
             }
             else -> if (pe == null) item { Waiting(peers, "Reading who is connected") } else {
-                itemsIndexed(pe) { n, x -> GroupedRow(n, pe.size) { Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp), Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(pe, { idx, x -> "pe:$idx:${x.client}:${x.progress}" }) { n, x -> GroupedRow(n, pe.size) { Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp), Arrangement.spacedBy(8.dp)) {
                     Text(x.client.ifEmpty { "Unknown app" }, Modifier.weight(1f), p.text, style = Type.body, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("has ${(x.progress * 100).toInt()}%" + (if (x.down > 0) ", gives ${size(x.down)}/s" else "") + if (x.up > 0) ", takes ${size(x.up)}/s" else "", color = p.text2, style = Type.small)
                 } } }
@@ -233,7 +258,13 @@ fun TorrentPage(m: DuckModel, hash: String) {
 @Composable
 private fun <T> held(now: T?): T? { var last by remember { mutableStateOf<T?>(null) }; LaunchedEffect(now) { if (now != null) last = now }; return now ?: last }
 
-fun copy(context: Context, label: String, text: String) = context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
+fun copy(context: Context, label: String, text: String, sensitive: Boolean = false) {
+    val clip = ClipData.newPlainText(label, text)
+    if (sensitive) {
+        clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+    }
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+}
 
 // ---- Shows and movies: editing, deleting, history
 
@@ -285,7 +316,9 @@ fun LibraryHistory(m: DuckModel, kinds: List<Kind>) {
     val read = load(now, m.changes) { m.api(now)?.recentHistory(60) }
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 0.dp, 16.dp, 6.dp), Arrangement.spacedBy(8.dp)) {
         if (kinds.size > 1) kinds.forEach { k -> Toggle(k.many, k == now) { kind = k } }
-        listOf("All", "Grabbed", "Imported", "Failed").forEach { f -> Chip(f, f == filter) { filter = f } }
+        Row(Modifier.selectableGroup(), Arrangement.spacedBy(8.dp)) {
+            listOf("All", "Grabbed", "Imported", "Failed").forEach { f -> Chip(f, f == filter) { filter = f } }
+        }
     }
     val all = held(read.value.takeIf { read.problem == null }?.let { now to it })?.takeIf { it.first == now }?.second
     if (all == null) { Waiting(read, "Reading ${now.label} history"); return }
@@ -427,7 +460,6 @@ private class Want(val id: Long, val place: Place.OfTitle, val title: String, va
 
 @Composable
 fun Arriving(m: DuckModel, kinds: List<Kind>, show: (Over) -> Unit) {
-    val p = LocalPalette.current
     val all = kinds.flatMap { k -> m.arr[k]?.queue.orEmpty().map { k to it } }.sortedByDescending { it.second.stuck }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         if (all.isNotEmpty()) item { Section("On the way to your library", count(all.size)) }
@@ -482,9 +514,18 @@ fun CollectionPage(m: DuckModel, id: Long) {
     val c = held(read.value)
     PageTop(m, c?.title.orEmpty(), Kind.Radarr)
     if (c == null) { Waiting(read, "Reading the collection"); return }
-    Row(Modifier.fillMaxWidth().padding(20.dp, 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).clip(RoundedCornerShape(14.dp))
+            .toggleable(value = c.monitored, enabled = !m.busy, role = Role.Switch) { on ->
+                m.act(Kind.Radarr, if (on) "Monitoring ${c.title}" else "No longer monitoring ${c.title}") {
+                    change("PUT", "collection", buildJsonObject { putJsonArray("collectionIds") { add(JsonPrimitive(id)) }; put("monitored", on) })
+                }
+            }
+            .heightIn(min = 48.dp).padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f)) { Text("Monitored", color = p.text, style = Type.title); Text("Radarr adds new movies in it by itself", color = p.text2, style = Type.small) }
-        Switch(c.monitored, { on -> m.act(Kind.Radarr, if (on) "Monitoring ${c.title}" else "No longer monitoring ${c.title}") { change("PUT", "collection", buildJsonObject { putJsonArray("collectionIds") { add(JsonPrimitive(id)) }; put("monitored", on) }) } }, enabled = !m.busy)
+        Switch(c.monitored, onCheckedChange = null, enabled = !m.busy)
     }
     PickGrid(m, c.movies.sortedBy { it.year }.map { it.pick() })
 }
@@ -499,8 +540,14 @@ fun Month(m: DuckModel, kinds: List<Kind>) {
     var at by rememberSaveable { mutableStateOf(YearMonth.from(today).toString()) }
     val month = YearMonth.parse(at)
     var picked by rememberSaveable { mutableStateOf(today.toString()) }
-    val read = load(kinds, month) { coming(kinds.mapNotNull { m.api(it) }, month.atDay(1), month.atEndOfMonth()).groupBy { it.day } }
-    val days = read.value
+    val read = load(kinds, month) {
+        val apis = kinds.mapNotNull { m.api(it) }
+        val (items, problems) = comingIsolated(apis, month.atDay(1), month.atEndOfMonth())
+        if (items.isEmpty() && apis.isNotEmpty() && problems.size == apis.size) throw Unreachable(problems.first())
+        items.groupBy { it.day } to problems
+    }
+    val days = read.value?.first
+    val warnings = read.value?.second.orEmpty()
     val first = java.time.temporal.WeekFields.of(locale).firstDayOfWeek
     fun move(n: Long) { val to = month.plusMonths(n); at = to.toString(); picked = (if (to == YearMonth.from(today)) today else to.atDay(1)).toString() }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -536,11 +583,23 @@ fun Month(m: DuckModel, kinds: List<Kind>) {
                 }
             }
         }
+        warnings.forEachIndexed { idx, w ->
+            item("mwarn:$idx") {
+                Row(
+                    Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.goldBg).padding(14.dp, 10.dp),
+                    Arrangement.spacedBy(10.dp),
+                    Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.warn, null, Modifier.size(18.dp), p.gold)
+                    Text(w, Modifier.weight(1f), p.onGold, style = Type.small)
+                }
+            }
+        }
         if (days == null) item { Waiting(read, "Reading the calendar") }
         else {
             val date = LocalDate.parse(picked); val list = days[date].orEmpty()
             item { Section(day(date.atTime(12, 0).atZone(ZoneId.systemDefault()).toEpochSecond()), if (list.isEmpty()) "" else count(list.size)) }
-            itemsIndexed(list) { n, x -> GroupedRow(n, list.size) { DatedRow(m, x) } }
+            itemsIndexed(list, { idx, x -> "${x.place.kind}:${x.place.id}:${x.day}:$idx" }) { n, x -> GroupedRow(n, list.size) { DatedRow(m, x) } }
             if (list.isEmpty()) item { Text("Nothing comes out on this day.", Modifier.padding(20.dp, 6.dp), p.text2, style = Type.body) }
         }
     }

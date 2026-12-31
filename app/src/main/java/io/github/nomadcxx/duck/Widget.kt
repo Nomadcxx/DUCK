@@ -13,12 +13,13 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.TransactionTooLargeException
 import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
-import androidx.core.net.toUri
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
+import androidx.core.net.toUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -26,14 +27,32 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.OkHttpClient
+import kotlinx.serialization.SerializationException
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+/** Runs a widget read/action without swallowing coroutine [kotlinx.coroutines.CancellationException]. */
+private suspend inline fun <T> widgetCall(block: suspend () -> T): T? = try {
+    block()
+} catch (_: Refused) {
+    null
+} catch (_: Unreachable) {
+    null
+} catch (_: AddressProblem) {
+    null
+} catch (_: IOException) {
+    null
+} catch (_: SerializationException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
 
 /** Speed, active queue and pause/resume controls on the home screen. */
 class Widget : AppWidgetProvider() {
@@ -54,8 +73,7 @@ class Widget : AppWidgetProvider() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val looking = CoroutineScope(Dispatchers.IO).async { lookDownloads(Store(context)) }
-                val state = withTimeoutOrNull(8500) { looking.await() }
+                val state = withTimeoutOrNull(8500) { lookDownloads(Store(context)) }
                     ?: DownloadWidgetState("No answer", "Tap to try again", emptyText = "Could not reach your downloader")
                 manager.updateAppWidget(ids, buildDownloadViews(context, state))
             } finally {
@@ -72,27 +90,38 @@ class Widget : AppWidgetProvider() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val store = Store(context)
-                withTimeoutOrNull(6000) {
-                    val nzb = store.load(Kind.NZBduck)
-                    if (nzb != null) {
-                        val api = Api(nzb, Kind.NZBduck)
-                        val q = runCatching { api.queue() }.getOrNull()
-                        if (q != null) {
-                            runCatching { api.change("POST", if (q.paused) "queue/resume" else "queue/pause") }.getOrNull()
+                // Refuse home-screen queue mutation when screen lock is enabled; just refresh views.
+                if (store.lock) {
+                    val state = withTimeoutOrNull(7500) { lookDownloads(store) }
+                        ?: DownloadWidgetState("No answer", "Tap to try again", emptyText = "Could not reach your downloader")
+                    manager.updateAppWidget(ids, buildDownloadViews(context, state))
+                    return@launch
+                }
+                val state = withTimeoutOrNull(8000) {
+                    withTimeoutOrNull(4000) {
+                        var toggledNzb = false
+                        val nzb = store.load(Kind.NZBduck)
+                        if (nzb != null) {
+                            val api = Api(nzb, Kind.NZBduck)
+                            val q = widgetCall { api.queue() }
+                            if (q != null && (q.paused || q.items.orEmpty().isNotEmpty())) {
+                                widgetCall { api.change("POST", if (q.paused) "queue/resume" else "queue/pause") }
+                                toggledNzb = true
+                            }
                         }
-                    } else {
-                        store.load(Kind.QBittorrent)?.let { c ->
-                            val api = Api(c, Kind.QBittorrent)
-                            val all = runCatching { api.torrents() }.getOrNull().orEmpty()
-                            val running = all.filter { !it.stopped && !it.done && !it.broken }
-                            val paused = all.filter { it.stopped && !it.done && !it.broken }
-                            if (running.isNotEmpty()) runCatching { api.torrents("stop", running) }.getOrNull()
-                            else if (paused.isNotEmpty()) runCatching { api.torrents("start", paused) }.getOrNull()
+                        if (!toggledNzb) {
+                            store.load(Kind.QBittorrent)?.let { c ->
+                                val api = Api(c, Kind.QBittorrent)
+                                val all = widgetCall { api.torrents() }.orEmpty()
+                                val running = all.filter { !it.stopped && !it.done && !it.broken }
+                                val paused = all.filter { it.stopped && !it.done && !it.broken }
+                                if (running.isNotEmpty()) widgetCall { api.torrents("stop", running) }
+                                else if (paused.isNotEmpty()) widgetCall { api.torrents("start", paused) }
+                            }
                         }
                     }
-                }
-                val state = withTimeoutOrNull(6500) { lookDownloads(store) }
-                    ?: DownloadWidgetState("No answer", "Tap to try again", emptyText = "Could not reach your downloader")
+                    lookDownloads(store)
+                } ?: DownloadWidgetState("No answer", "Tap to try again", emptyText = "Could not reach your downloader")
                 manager.updateAppWidget(ids, buildDownloadViews(context, state))
             } finally {
                 pending.finish()
@@ -124,10 +153,15 @@ class UpcomingWidget : AppWidgetProvider() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val store = Store(context)
-                val looking = CoroutineScope(Dispatchers.IO).async { lookUpcoming(context, store) }
-                val (state, posters) = withTimeoutOrNull(9000) { looking.await() }
+                val (state, posters) = withTimeoutOrNull(8500) { lookUpcoming(context, store) }
                     ?: (upcomingSummary(emptyList(), LocalDate.now(), store.widgets, store.lock, connected = true, answered = false) to emptyMap())
-                manager.updateAppWidget(ids, buildUpcomingViews(context, state, posters))
+                try {
+                    manager.updateAppWidget(ids, buildUpcomingViews(context, state, posters))
+                } catch (e: RuntimeException) {
+                    if (e.cause is TransactionTooLargeException) {
+                        manager.updateAppWidget(ids, buildUpcomingViews(context, state, emptyMap()))
+                    } else throw e
+                }
             } finally {
                 pending.finish()
             }
@@ -143,6 +177,11 @@ class UpcomingWidget : AppWidgetProvider() {
 fun refreshWidgets(context: Context) {
     Widget.refresh(context)
     UpcomingWidget.refresh(context)
+}
+
+/** Wipes cached widget posters (e.g. when forgetting a service or enabling app lock). */
+fun clearWidgetPosterCache(context: Context) {
+    try { File(context.cacheDir, "widget_posters").deleteRecursively() } catch (_: SecurityException) {}
 }
 
 data class DownloadRow(
@@ -252,7 +291,7 @@ private fun buildDownloadViews(context: Context, state: DownloadWidgetState): Re
                     setTextViewText(R.id.right, row.right)
                     setProgressBar(R.id.progress, 100, row.percent.coerceIn(0, 100), false)
                     setTextViewText(R.id.status, row.status)
-                    setTextColor(R.id.status, context.getColor(if (row.bad) R.color.widget_bad else R.color.widget_text2))
+                    setTextColor(R.id.status, context.getColor(if (row.bad) R.color.widget_bad_text else R.color.widget_text2))
                     setOnClickFillInIntent(R.id.row, Intent().setData(row.link.toUri()))
                 }
                 items.addItem(index.toLong(), itemView)
@@ -330,9 +369,9 @@ private fun buildUpcomingViews(context: Context, state: UpcomingWidgetState, pos
                         setViewVisibility(R.id.badge, View.VISIBLE)
                         setTextViewText(R.id.badge, row.badge)
                         val (bg, fg) = when (row.badgeTone) {
-                            "good" -> R.drawable.widget_pill_good to R.color.widget_good
-                            "bad" -> R.drawable.widget_pill_bad to R.color.widget_bad
-                            else -> R.drawable.widget_pill_today to R.color.widget_usenet
+                            "good" -> R.drawable.widget_pill_good to R.color.widget_good_text
+                            "bad" -> R.drawable.widget_pill_bad to R.color.widget_bad_text
+                            else -> R.drawable.widget_pill_today to R.color.widget_usenet_text
                         }
                         setInt(R.id.badge, "setBackgroundResource", bg)
                         setTextColor(R.id.badge, context.getColor(fg))
@@ -347,6 +386,13 @@ private fun buildUpcomingViews(context: Context, state: UpcomingWidgetState, pos
             setRemoteAdapter(R.id.list, items.build())
             setPendingIntentTemplate(R.id.list, listTemplateIntent(context, 23))
         }
+
+        if (state.footer.isNotEmpty()) {
+            setTextViewText(R.id.footer, state.footer)
+            setViewVisibility(R.id.footer, View.VISIBLE)
+        } else {
+            setViewVisibility(R.id.footer, View.GONE)
+        }
     }
 
     return RemoteViews(mapOf(
@@ -358,13 +404,13 @@ private fun buildUpcomingViews(context: Context, state: UpcomingWidgetState, pos
 private suspend fun lookDownloads(store: Store): DownloadWidgetState = coroutineScope {
     val prefs = store.widgets
     val locked = store.lock
-    val nzb = store.load(Kind.NZBduck)?.let { c -> async { runCatching { Api(c, Kind.NZBduck).queue() }.getOrNull() } }
+    val nzb = store.load(Kind.NZBduck)?.let { c -> async { widgetCall { Api(c, Kind.NZBduck).queue() } } }
     val tor = store.load(Kind.QBittorrent)?.let { c ->
         async {
-            runCatching {
+            widgetCall {
                 val api = Api(c, Kind.QBittorrent)
                 (api.torrents("downloading") + api.torrents("errored") + api.torrents("paused")).distinctBy { it.hash }
-            }.getOrNull()
+            }
         }
     }
     if (nzb == null && tor == null) {
@@ -385,12 +431,12 @@ private suspend fun lookUpcoming(context: Context, store: Store): Pair<UpcomingW
         "movies" -> listOf(Kind.Radarr)
         else -> listOf(Kind.Sonarr, Kind.Radarr)
     }
-    val apis = wanted.mapNotNull { k -> store.load(k)?.let { k to Api(it, k) } }
+    val apis = wanted.mapNotNull { k -> store.load(k)?.let { c -> widgetCall { k to Api(c, k) } } }
     if (apis.isEmpty()) {
         return@coroutineScope upcomingSummary(emptyList(), today, prefs, locked, connected = false, answered = false) to emptyMap()
     }
     val calls = apis.map { (k, api) ->
-        k to async { runCatching { coming(listOf(api), today, today.plusDays(days - 1L)) }.getOrNull() }
+        k to async { widgetCall { coming(listOf(api), today, today.plusDays(days - 1L)) } }
     }
     val results = calls.map { (k, job) -> k to job.await() }
     val answered = results.any { it.second != null }
@@ -489,14 +535,14 @@ fun downloadWidgetState(
         }
     }.take(15)
 
+    val nzbControllable = q != null && (q.paused || nzbItems.isNotEmpty())
+    val torControllable = activeTorrents.any { !it.broken }
     val paused = when {
-        q != null -> q.paused
-        else -> activeTorrents.isNotEmpty() && activeTorrents.all { it.stopped || it.broken }
+        nzbControllable -> q.paused
+        torControllable -> activeTorrents.filter { !it.broken }.all { it.stopped }
+        else -> q?.paused == true
     }
-    val canTogglePause = when {
-        q != null -> q.paused || nzbItems.isNotEmpty()
-        else -> activeTorrents.any { !it.broken }
-    }
+    val canTogglePause = !locked && (nzbControllable || torControllable)
     val primaryLink = if (q == null || (nzbItems.isEmpty() && activeTorrents.isNotEmpty())) "duck://torrents" else "duck://usenet"
     val emptyText = if (rows.isEmpty()) "All caught up · queues are idle" else ""
 
@@ -673,9 +719,9 @@ private const val MAX_POSTERS = 14
 private const val POSTER_W = 64
 private const val POSTER_H = 96
 private const val POSTER_CACHE_MS = 24L * 60 * 60 * 1000
+private const val POSTER_MAX_BYTES = 2L * 1024 * 1024
 
-private val posterHttp = OkHttpClient.Builder()
-    .followRedirects(false)
+private val posterHttp = SharedHttp.base.newBuilder()
     .connectTimeout(2, TimeUnit.SECONDS)
     .readTimeout(3, TimeUnit.SECONDS)
     .build()
@@ -688,45 +734,65 @@ private suspend fun loadWidgetPosters(
     coroutineScope {
         val dir = File(context.cacheDir, "widget_posters").apply { mkdirs() }
         prunePosterCache(dir)
+        val cardBg = context.getColor(R.color.widget_card)
         rows.map { row ->
             async(Dispatchers.IO) {
                 val key = posterKey(row.kind, row.id)
-                val bmp = fetchRoundedPoster(dir, key, apis[row.kind], row.id)
+                val bmp = fetchRoundedPoster(dir, apis[row.kind], row.id, cardBg)
                 if (bmp != null) key to bmp else null
             }
         }.awaitAll().filterNotNull().toMap()
     }
 }.orEmpty()
 
-private fun fetchRoundedPoster(dir: File, key: String, api: Api?, id: Long): Bitmap? {
-    val file = File(dir, sha256Hex(key) + ".img")
+private suspend fun fetchRoundedPoster(dir: File, api: Api?, id: Long, cardBg: Int): Bitmap? {
+    if (api == null) return null
+    val cacheKey = sha256Hex("${api.kind.name}:${api.hostKey}:$id")
+    val file = File(dir, "$cacheKey.img")
     val bytes = if (file.exists() && System.currentTimeMillis() - file.lastModified() < POSTER_CACHE_MS) {
-        runCatching { file.readBytes() }.getOrNull()
+        try { file.readBytes() } catch (_: IOException) { null }
     } else {
-        val pic = api?.picture("mediacover/$id/poster-250.jpg") ?: return null
-        val downloaded = runCatching {
+        val pic = api.picture("mediacover/$id/poster-250.jpg") ?: return null
+        val downloaded = widgetCall {
             val req = Request.Builder().url(pic.first).apply { pic.second.forEach { (k, v) -> header(k, v) } }.build()
-            posterHttp.newCall(req).execute().use { r -> if (r.isSuccessful) r.body.bytes() else null }
-        }.getOrNull()
-        if (downloaded != null && downloaded.size in 100..2_000_000) {
-            runCatching { file.writeBytes(downloaded) }.getOrNull()
+            posterHttp.newCall(req).awaitResponse().use { r ->
+                if (r.isSuccessful) readBoundedBytes(r.body.byteStream(), POSTER_MAX_BYTES) else null
+            }
+        }
+        if (downloaded != null && downloaded.size in 100..POSTER_MAX_BYTES.toInt()) {
+            try {
+                val tmp = File(dir, "$cacheKey.tmp")
+                tmp.writeBytes(downloaded)
+                if (!tmp.renameTo(file)) tmp.delete()
+            } catch (_: IOException) {
+            }
             downloaded
         } else null
     } ?: return null
-    return decodeRoundedPoster(bytes)
+    return decodeRoundedPoster(bytes, cardBg)
 }
 
-private fun decodeRoundedPoster(bytes: ByteArray): Bitmap? {
+private fun decodeRoundedPoster(bytes: ByteArray, cardBg: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
     while (bounds.outWidth / (sample * 2) >= POSTER_W && bounds.outHeight / (sample * 2) >= POSTER_H) sample *= 2
-    val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+    val raw = BitmapFactory.decodeByteArray(
+        bytes,
+        0,
+        bytes.size,
+        BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        },
+    ) ?: return null
     val scaled = raw.scale(POSTER_W, POSTER_H)
     if (scaled !== raw) raw.recycle()
-    val out = createBitmap(POSTER_W, POSTER_H)
+    // RGB_565 halves Binder IPC memory; filling with cardBg blends rounded corners cleanly.
+    val out = createBitmap(POSTER_W, POSTER_H, Bitmap.Config.RGB_565)
     val canvas = Canvas(out)
+    canvas.drawColor(cardBg)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
     }

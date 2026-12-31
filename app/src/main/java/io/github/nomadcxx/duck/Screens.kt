@@ -3,15 +3,16 @@ package io.github.nomadcxx.duck
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -22,13 +23,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -96,7 +97,7 @@ fun DuckApp(m: DuckModel) {
     var over by remember { mutableStateOf<Over?>(null) }
     var homeKind by rememberSaveable { mutableStateOf<Kind?>(null) }
     var homeBooks by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(m.abook) { if (m.abook?.configured != true) homeBooks = false }
+    LaunchedEffect(m.abookReady) { if (!m.abookReady) homeBooks = false }
     var libraryTab by rememberSaveable { mutableStateOf("") }
     var usenetSection by rememberSaveable { mutableStateOf(USENET_QUEUE) }
     val order = remember(m.layout.tabs) {
@@ -149,10 +150,10 @@ fun DuckApp(m: DuckModel) {
                 } else if (dest.libraryTab == Kind.Radarr.many && !m.has(Kind.Radarr)) {
                     go(Tab.Services)
                     m.notice = Notice("Connect Radarr in Services first.")
-                } else if (dest.libraryTab == COMING && !m.has(Kind.Sonarr) && !m.has(Kind.Radarr)) {
+                } else if ((dest.libraryTab == COMING || dest.libraryTab == "On the way") && !m.has(Kind.Sonarr) && !m.has(Kind.Radarr)) {
                     go(Tab.Services)
                     m.notice = Notice("Connect Sonarr or Radarr in Services first.")
-                } else if (dest.homeAudiobooks && m.abook?.configured != true) {
+                } else if (dest.homeAudiobooks && !m.abookReady) {
                     go(Tab.Services)
                     m.notice = Notice("Connect abook.link in Services first.")
                 } else {
@@ -215,68 +216,77 @@ fun DuckApp(m: DuckModel) {
         Row(Modifier.padding(inner).consumeWindowInsets(inner).imePadding().fillMaxSize()) {
             if (place == null && wide) SideTabs(order, tab, activeFailures, brokenTorrents, ::go)
             Column(Modifier.weight(1f).fillMaxHeight()) {
-            SpectrumLine(m.moving)
-            when (place) {
-                is Place.Job -> m.page?.let { ItemPage(m, it) { o -> over = o } }
-                is Place.OfTitle -> key(place) {
-                    val at = if (m.links[place.kind]?.route == null) null else m.api(place.kind)?.picture("mediacover/${place.id}/fanart-360.jpg")
-                    Behind(at?.first.orEmpty(), at?.second, "back${place.kind}${place.id}") { TitlePage(m, place.kind, place.id) }
-                }
-                is Place.Releases -> key(place) { ReleasesPage(m, place.hunt) }
-                is Place.Find -> key(place) { FindPage(m, place) }
-                is Place.Browse -> key(place) { BrowsePage(m, place) }
-                is Place.Person -> key(place) { PersonPage(m, place.id, place.name) }
-                is Place.Preview -> key(place) { Behind(place.pick.backdrop, null, place.pick.backdrop) { PreviewPage(m, place.pick) } }
-                is Place.OfTorrent -> key(place) { TorrentPage(m, place.hash) }
-                is Place.OfCollection -> key(place) { CollectionPage(m, place.id) }
-                is Place.Import -> key(place) { ImportPage(m, place.kind, place.item) }
-                Place.Order -> OrderPage(m)
-                Place.Torrents -> TorrentsPage(m) { over = it }
-                Place.Plex -> PlexPage(m)
-                is Place.Audiobook -> key(place) { AudiobookPage(m, place.entry) { m.clearStack(); go(Tab.Usenet) } }
-                null -> {
-                    HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = m.layout.swipe, key = { order[it] }) { index ->
-                        val tab = order[index]
-                        Column(Modifier.fillMaxSize()) {
-                            Header(tab.label, m) {
-                                if (tab == Tab.Home) Square(Icons.tune, "Customise Home", plain = true, size = 36.dp) { over = Over.HomeRows }
-                                if (managers.isNotEmpty() && (tab == Tab.Home || tab == Tab.Library)) {
-                                    val selected = if (tab == Tab.Home) homeKind else managers.find { it.many == libraryTab }
-                                    val target = selected?.takeIf { it in managers } ?: managers.first()
-                                    Button(
-                                        { m.open(Place.Find(target)) },
-                                        Modifier.height(36.dp),
-                                        shape = RoundedCornerShape(18.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                    ) {
-                                        Icon(Icons.plus, null, Modifier.size(16.dp))
-                                        Text("Add", Modifier.padding(start = 4.dp), style = Type.label.copy(fontSize = 13.sp, lineHeight = 16.sp))
+                SpectrumLine(m.moving)
+                when (place) {
+                    is Place.Job -> m.page?.let { ItemPage(m, it) { o -> over = o } }
+                    is Place.OfTitle -> key(place) {
+                        val api = m.api(place.kind)
+                        val at = if (m.links[place.kind]?.route == null) null else api?.picture("mediacover/${place.id}/fanart-360.jpg")
+                        Behind(at?.first.orEmpty(), at?.second, "back${place.kind}${api?.hostKey.orEmpty()}${place.id}") { TitlePage(m, place.kind, place.id) }
+                    }
+                    is Place.Releases -> key(place) { ReleasesPage(m, place.hunt) }
+                    is Place.Find -> key(place) { FindPage(m, place) }
+                    is Place.Browse -> key(place) { BrowsePage(m, place) }
+                    is Place.Person -> key(place) { PersonPage(m, place.id, place.name) }
+                    is Place.Preview -> key(place) { Behind(place.pick.backdrop, null, place.pick.backdrop) { PreviewPage(m, place.pick) } }
+                    is Place.OfTorrent -> key(place) { TorrentPage(m, place.hash) }
+                    is Place.OfCollection -> key(place) { CollectionPage(m, place.id) }
+                    is Place.Import -> key(place) { ImportPage(m, place.kind, place.item) }
+                    Place.Order -> OrderPage(m)
+                    Place.Torrents -> TorrentsPage(m) { over = it }
+                    Place.Plex -> PlexPage(m)
+                    is Place.Audiobook -> key(place) {
+                        AudiobookPage(
+                            m,
+                            place.entry,
+                            toUsenet = { usenetSection = USENET_QUEUE; m.clearStack(); go(Tab.Usenet) },
+                            toServices = { m.clearStack(); go(Tab.Services) },
+                        )
+                    }
+                    null -> {
+                        HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = m.layout.swipe, key = { order[it] }) { index ->
+                            val tab = order[index]
+                            val showingBooks = tab == Tab.Home && homeBooks && m.abookReady
+                            Column(Modifier.fillMaxSize()) {
+                                Header(tab.label, m) {
+                                    if (tab == Tab.Home && !showingBooks) Square(Icons.tune, "Customise Home", plain = true, size = 36.dp) { over = Over.HomeRows }
+                                    if (managers.isNotEmpty() && ((tab == Tab.Home && !showingBooks) || tab == Tab.Library)) {
+                                        val selected = if (tab == Tab.Home) homeKind else managers.find { it.many == libraryTab }
+                                        val target = selected?.takeIf { it in managers } ?: managers.first()
+                                        Button(
+                                            { m.open(Place.Find(target)) },
+                                            Modifier.heightIn(min = 36.dp),
+                                            shape = RoundedCornerShape(18.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        ) {
+                                            Icon(Icons.plus, null, Modifier.size(16.dp))
+                                            Text("Add", Modifier.padding(start = 4.dp), style = Type.label.copy(fontSize = 13.sp, lineHeight = 16.sp))
+                                        }
+                                    }
+                                    if (tab == Tab.Usenet && m.has(Kind.NZBduck)) {
+                                        Square(Icons.tune, "Speed and limits", plain = true, size = 36.dp) { over = Over.Downloads }
+                                        Square(Icons.plus, "Add an NZB", main = true, size = 36.dp) { m.incoming = Incoming(torrent = false) }
+                                    }
+                                    if (tab == Tab.Torrents && m.has(Kind.QBittorrent)) {
+                                        Square(Icons.tune, "Speed and limits", plain = true, size = 36.dp) { over = Over.Downloads }
+                                        Square(Icons.plus, "Add a torrent", main = true, size = 36.dp) { m.incoming = Incoming(torrent = true) }
                                     }
                                 }
-                                if (tab == Tab.Usenet && m.has(Kind.NZBduck)) {
-                                    Square(Icons.tune, "Speed and limits", plain = true, size = 36.dp) { over = Over.Downloads }
-                                    Square(Icons.plus, "Add an NZB", main = true, size = 36.dp) { m.incoming = Incoming(torrent = false) }
-                                }
-                                if (tab == Tab.Torrents && m.has(Kind.QBittorrent)) {
-                                    Square(Icons.tune, "Speed and limits", plain = true, size = 36.dp) { over = Over.Downloads }
-                                    Square(Icons.plus, "Add a torrent", main = true, size = 36.dp) { m.incoming = Incoming(torrent = true) }
-                                }
-                            }
-                            if (tab == Tab.Usenet) Offline(m, Kind.NZBduck) { editing = Kind.NZBduck }
-                            if (tab == Tab.Torrents) Offline(m, Kind.QBittorrent) { editing = Kind.QBittorrent }
-                            tabs.SaveableStateProvider(tab) {
-                                when (tab) {
-                                    Tab.Home -> Home(m, homeKind, homeBooks, { homeKind = it; homeBooks = false }, { homeBooks = true }, { over = Over.HomeRows }, ::go)
-                                    Tab.Usenet -> UsenetTab(m, usenetSection, { usenetSection = it }, { editing = Kind.NZBduck }) { over = it }
-                                    Tab.Torrents -> TorrentsTab(m, { editing = Kind.QBittorrent }) { over = it }
-                                    Tab.Library -> Library(m, managers, libraryTab, { libraryTab = it }, { editing = it }) { over = it }
-                                    Tab.Services -> Services(m, onEdit = { editing = it }, onTorrents = { go(Tab.Torrents) }) { over = it }
+                                if (tab == Tab.Usenet) Offline(m, Kind.NZBduck) { editing = Kind.NZBduck }
+                                if (tab == Tab.Torrents) Offline(m, Kind.QBittorrent) { editing = Kind.QBittorrent }
+                                tabs.SaveableStateProvider(tab) {
+                                    when (tab) {
+                                        Tab.Home -> Home(m, homeKind, homeBooks, { homeKind = it; homeBooks = false }, { homeBooks = true }, { over = Over.HomeRows }, ::go)
+                                        Tab.Usenet -> UsenetTab(m, usenetSection, { usenetSection = it }, { editing = Kind.NZBduck }) { over = it }
+                                        Tab.Torrents -> TorrentsTab(m, active = pager.currentPage == index, connect = { editing = Kind.QBittorrent }) { over = it }
+                                        Tab.Library -> Library(m, managers, libraryTab, { libraryTab = it }, { editing = it }) { over = it }
+                                        Tab.Services -> Services(m, onEdit = { editing = it }, onTorrents = { go(Tab.Torrents) }) { over = it }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
             }
         }
     }
@@ -292,13 +302,13 @@ private fun Tabs(order: List<Tab>, on: Tab, failures: Int, brokenTorrents: Int, 
     Column(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding()) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
         Row(
-            Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp),
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).selectableGroup().padding(horizontal = 6.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             order.forEach { t ->
                 val selected = t == on
                 Column(
-                    Modifier.weight(1f).fillMaxHeight().selectable(selected, role = Role.Tab) { pick(t) },
+                    Modifier.weight(1f).heightIn(min = 48.dp).selectable(selected, role = Role.Tab) { pick(t) },
                     Arrangement.Center,
                     Alignment.CenterHorizontally,
                 ) {
@@ -337,12 +347,19 @@ private fun TabIcon(t: Tab, failures: Int, brokenTorrents: Int, tint: Color = Lo
     }
 }
 
-/** Five names share the width of the screen, so they stop growing before they would be cut. */
+/** Five names share the width of the screen, allowing readable scaling up to 1.35x before clamping. */
 @Composable
 private fun TabName(t: Tab, color: Color = Color.Unspecified) {
     val scale = LocalDensity.current.fontScale
-    val limit = (LocalWindowInfo.current.containerDpSize.width.value / 345f).coerceIn(1f, 1.25f)
-    Text(t.label, color = color, style = Type.tab.copy(fontSize = 11.sp * minOf(1f, limit / scale), lineHeight = 14.sp), maxLines = 1)
+    val limit = (LocalWindowInfo.current.containerDpSize.width.value / 320f).coerceIn(1.1f, 1.35f)
+    val factor = minOf(1f, limit / scale)
+    Text(
+        t.label,
+        color = color,
+        style = Type.tab.copy(fontSize = 11.sp * factor, lineHeight = 14.sp * factor),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
@@ -350,11 +367,11 @@ private fun Header(title: String, m: DuckModel, action: @Composable () -> Unit) 
     val p = LocalPalette.current
     val route = m.links.toSortedMap().values.firstNotNullOfOrNull { it.route }
     val compact = LocalWindowInfo.current.containerDpSize.width < 360.dp * LocalDensity.current.fontScale
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).heightIn(min = 42.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 2.dp, bottom = 2.dp).heightIn(min = 48.dp), Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
         Image(painterResource(R.drawable.duck), null, Modifier.size(28.dp))
-        Text(title, Modifier.weight(1f).semantics { heading() }, p.text, style = Type.heading.copy(fontSize = 20.sp, lineHeight = 25.sp))
+        Text(title, Modifier.weight(1f).padding(start = 4.dp).semantics { heading() }, p.text, style = Type.heading.copy(fontSize = 20.sp, lineHeight = 25.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (!compact && m.links.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.padding(end = 4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(if (route != null) p.library else p.text2))
                 Text(when (route) { Route.Home -> "Local"; Route.Away -> "Away"; null -> if (m.links.values.all { it.problem != null }) "Offline" else "Looking" }, color = p.text2, style = Type.small.copy(fontSize = 12.sp))
             }
@@ -394,7 +411,7 @@ private fun UsenetTab(m: DuckModel, section: String, choose: (String) -> Unit, c
     }
     val failures = m.live.history.count { it.failed && !m.isArchived(it) }
     val active = if (section == USENET_HISTORY) USENET_HISTORY else USENET_QUEUE
-    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp)) {
+    Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp).selectableGroup(), Arrangement.spacedBy(8.dp)) {
         Chip(USENET_QUEUE, active == USENET_QUEUE, Modifier.weight(1f), tight = true, slim = true) { choose(USENET_QUEUE) }
         Chip(if (failures > 0) "$USENET_HISTORY · $failures" else USENET_HISTORY, active == USENET_HISTORY, Modifier.weight(1f), tight = true, slim = true) { choose(USENET_HISTORY) }
     }
@@ -402,13 +419,13 @@ private fun UsenetTab(m: DuckModel, section: String, choose: (String) -> Unit, c
 }
 
 @Composable
-private fun TorrentsTab(m: DuckModel, connect: () -> Unit, show: (Over) -> Unit) {
+private fun TorrentsTab(m: DuckModel, active: Boolean, connect: () -> Unit, show: (Over) -> Unit) {
     if (!m.has(Kind.QBittorrent)) {
         Empty("qBittorrent is not connected", "Connect qBittorrent to manage your torrents, categories and speed limits.")
         Box(Modifier.fillMaxWidth(), Alignment.Center) { Pill("Connect qBittorrent", main = true, onClick = connect) }
         return
     }
-    TorrentsView(m, show, embedded = true)
+    TorrentsView(m, show, embedded = true, active = active)
 }
 
 @Composable
@@ -454,7 +471,7 @@ private fun UsenetNow(m: DuckModel, show: (Over) -> Unit) {
         itemsIndexed(locked, { _, i -> i.id }) { _, i ->
             Attention(Icons.lock, "${i.title} needs a password", i.passwordUntil?.let { "Held until ${day(it).lowercase().takeIf { d -> d == "today" } ?: day(it)}, ${clock(it)}" } ?: "", "Unlock") { show(Over.Unlock(i)) }
         }
-        itemsIndexed(m.live.warnings, { _, w -> "w" + w.key }) { _, w -> Attention(Icons.warn, w.title, w.message, "Dismiss", quiet = true) { m.dismiss(w) } }
+        itemsIndexed(m.live.warnings, { idx, w -> "w:$idx:${w.key}" }) { _, w -> Attention(Icons.warn, w.title, w.message, "Dismiss", quiet = true) { m.dismiss(w) } }
         itemsIndexed(stuck, { _, s -> "${s.first}${s.second.id}" }) { _, (k, s) -> Attention(Icons.warn, "${ReleaseName.parse(s.title).title} is stuck", "${k.label} could not import it.", "See why") { show(Over.Stuck(k, s)) } }
         if (m.tasks.isNotEmpty()) item("plex") { Attention(Icons.warn, "Plex2Jellyfin needs you", count(m.tasks.size) + " to look at", "Open", quiet = true) { m.open(Place.Plex) } }
         if (moving.isNotEmpty()) {
@@ -511,7 +528,7 @@ private fun UsenetActivity(m: DuckModel, show: (Over) -> Unit) {
     val days = shown.filter { !it.failed }.groupBy { day(it.completedAt) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item("filters") {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 2.dp), Arrangement.spacedBy(8.dp)) {
                 (listOf("All", "Failed", "Archived") + kinds).forEach { f ->
                     val label = when {
                         f == "Failed" && failures > 0 -> "Failed $failures"
@@ -567,11 +584,11 @@ fun Fact(label: String, value: String) {
 @Composable
 private fun ItemPage(m: DuckModel, page: Page, show: (Over) -> Unit) {
     val p = LocalPalette.current
-    val q = m.live.queue ?: return
+    val q = m.live.queue ?: Queue()
     val item = q.items.orEmpty().find { it.id == page.id }
     val old = m.live.history.find { it.id == page.id }
     val name = item?.name ?: old?.name
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         Square(Icons.back, "Back", plain = true, size = 40.dp) { m.back() }
         Spacer(Modifier.weight(1f))
         if (item != null) Square(Icons.more, "Controls", plain = true, size = 40.dp) { show(Over.Controls(item.id)) }
@@ -641,8 +658,14 @@ private fun StageRow(s: Stage, last: Boolean, failed: Boolean) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Sheet(close: () -> Unit, content: @Composable ColumnScope.() -> Unit) = ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp).padding(bottom = 20.dp), content = content)
+fun Sheet(close: () -> Unit, canDismiss: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
+    val state = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { canDismiss || it != SheetValue.Hidden },
+    )
+    ModalBottomSheet(onDismissRequest = { if (canDismiss) close() }, sheetState = state) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp).padding(bottom = 20.dp), content = content)
+    }
 }
 
 @Composable
@@ -802,7 +825,7 @@ private fun Remove(i: HistoryItem, close: () -> Unit, go: (Boolean) -> Unit) {
         text = {
             Column {
                 Text(if (canDelete) "The downloaded files stay unless you choose to delete them." else if (i.failed) "It can no longer be tried again from here." else "The copy in your library stays.")
-                if (canDelete) Row(Modifier.fillMaxWidth().clickable(role = Role.Checkbox) { files = !files }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (canDelete) Row(Modifier.fillMaxWidth().toggleable(files, role = Role.Checkbox) { files = it }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(files, null); Text("Delete the files too", Modifier.padding(start = 12.dp))
                 }
             }
@@ -858,7 +881,7 @@ private fun AddSheet(m: DuckModel, what: Incoming) {
         } else {
             OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), label = { Text(if (both) "Link to an NZB or torrent" else if (torrent) "Magnet or torrent link" else "Link to an NZB") }, singleLine = true, keyboardOptions = web)
             Pill("Choose files instead", Modifier.padding(top = 10.dp)) { picker.launch(arrayOf("*/*")) }
-            if (both && !(link.isNotBlank() && Incoming(link).torrent)) Row(Modifier.padding(top = 10.dp), Arrangement.spacedBy(8.dp)) {
+            if (both && !(link.isNotBlank() && Incoming(link).torrent)) Row(Modifier.padding(top = 10.dp).selectableGroup(), Arrangement.spacedBy(8.dp)) {
                 Chip("NZB", !torrent, Modifier.weight(1f)) { chosen = false }
                 Chip("Torrent", torrent, Modifier.weight(1f)) { chosen = true }
             }
@@ -868,7 +891,7 @@ private fun AddSheet(m: DuckModel, what: Incoming) {
         if (!torrent) {
             OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text(if (what.files.size > 1) "Archive password for all (optional)" else "Archive password (optional)") }, singleLine = true, keyboardOptions = exact)
             Text("Priority", Modifier.padding(start = 6.dp, top = 18.dp, bottom = 8.dp), p.text, style = Type.section)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf(null, -1, 0, 1).forEach { v -> Chip(if (v == null) "Default" else priorityName(v), v == priority, Modifier.weight(1f), tight = true) { priority = v } } }
+            Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf(null, -1, 0, 1).forEach { v -> Chip(if (v == null) "Default" else priorityName(v), v == priority, Modifier.weight(1f), tight = true) { priority = v } } }
         }
         Categories(if (torrent) known.first else m.categories.filter { it != "default" }, category, if (torrent) "None" else "Default", canMake = torrent) { category = it }
         if (torrent) {

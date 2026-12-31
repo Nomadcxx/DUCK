@@ -5,8 +5,10 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.core.content.edit
+import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -22,13 +24,11 @@ class Store(context: Context) {
     /** Null when nothing is saved, or when the phone can no longer read the saved key. */
     fun load(kind: Kind): Connection? {
         val sealed = prefs.getString(name(kind, "key"), null) ?: return null
-        val key = try {
-            open(sealed)
-        } catch (_: GeneralSecurityException) {
-            return null
-        }
+        val key = openSafe(sealed) ?: return null
         fun field(f: String) = prefs.getString(name(kind, f), "")!!
-        val headers = field("headers").ifEmpty { null }?.let { runCatching { json.decodeFromString<Map<String, String>>(open(it)) }.getOrNull() }.orEmpty()
+        val headers = field("headers").ifEmpty { null }?.let { raw ->
+            openSafe(raw)?.let { runCatching { json.decodeFromString<Map<String, String>>(it) }.getOrNull() }
+        }.orEmpty()
         return Connection(field("home"), field("away"), key, field("user"), headers)
     }
 
@@ -48,17 +48,13 @@ class Store(context: Context) {
 
     /** The owner's TMDB key, or null. */
     var tmdb: String?
-        get() = prefs.getString("tmdb", null)?.let { try { open(it) } catch (_: GeneralSecurityException) { null } }
+        get() = prefs.getString("tmdb", null)?.let { openSafe(it) }
         set(v) = prefs.edit { putString("tmdb", v?.let { seal(it) }) }
 
     /** Encrypted abook.link + NZB indexer settings, or null. */
     var abook: AbookConfig?
         get() = prefs.getString("abook", null)?.let { raw ->
-            try {
-                json.decodeFromString<AbookConfig>(open(raw))
-            } catch (_: Exception) {
-                null
-            }
+            openSafe(raw)?.let { runCatching { json.decodeFromString<AbookConfig>(it) }.getOrNull() }
         }
         set(v) = prefs.edit {
             if (v == null) remove("abook") else putString("abook", seal(json.encodeToString(v)))
@@ -100,10 +96,73 @@ class Store(context: Context) {
     fun remembered(kind: Kind): Pair<Int, String> = prefs.getInt("${kind.name}_profile", 0) to prefs.getString("${kind.name}_folder", "")!!
     fun remember(kind: Kind, profile: Int, folder: String) = prefs.edit { putInt("${kind.name}_profile", profile).putString("${kind.name}_folder", folder) }
 
-    private fun secret(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+    private fun openSafe(sealed: String): String? = try {
+        open(sealed)
+    } catch (_: GeneralSecurityException) {
+        null
+    } catch (_: ProviderException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: IOException) {
+        null
+    }
+
+    fun seal(text: String): String {
+        val bytes = text.toByteArray()
+        return try {
+            encryptWith(secret(), bytes)
+        } catch (e: GeneralSecurityException) {
+            // If the keystore alias was permanently invalidated, recreate it once.
+            val fresh = resetSecret()
+            encryptWith(fresh, bytes)
+        } catch (e: ProviderException) {
+            val fresh = resetSecret()
+            encryptWith(fresh, bytes)
+        }
+    }
+
+    private fun encryptWith(key: SecretKey, bytes: ByteArray): String {
+        val c = Cipher.getInstance(MODE).apply { init(Cipher.ENCRYPT_MODE, key) }
+        return Base64.encodeToString(c.iv + c.doFinal(bytes), Base64.NO_WRAP)
+    }
+
+    fun open(sealed: String): String {
+        val b = Base64.decode(sealed, Base64.NO_WRAP)
+        // 12-byte GCM IV + 16-byte GCM auth tag minimum.
+        if (b.size < 28) throw IllegalArgumentException("Corrupted sealed payload")
+        val c = Cipher.getInstance(MODE).apply { init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, b, 0, 12)) }
+        return String(c.doFinal(b, 12, b.size - 12))
+    }
+
+    private companion object {
+        const val ALIAS = "duck"
+        const val MODE = "AES/GCM/NoPadding"
+
+        @Volatile private var cachedKey: SecretKey? = null
+        private val keyLock = Any()
+
+        fun secret(): SecretKey {
+            cachedKey?.let { return it }
+            return synchronized(keyLock) {
+                cachedKey?.let { return@synchronized it }
+                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                val key = (ks.getKey(ALIAS, null) as? SecretKey) ?: generateKey()
+                cachedKey = key
+                key
+            }
+        }
+
+        fun resetSecret(): SecretKey = synchronized(keyLock) {
+            cachedKey = null
+            try {
+                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                if (ks.containsAlias(ALIAS)) ks.deleteEntry(ALIAS)
+            } catch (_: Exception) {}
+            generateKey().also { cachedKey = it }
+        }
+
+        private fun generateKey(): SecretKey = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
             init(
                 KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                     .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -112,21 +171,5 @@ class Store(context: Context) {
             )
             generateKey()
         }
-    }
-
-    fun seal(text: String): String {
-        val c = Cipher.getInstance(MODE).apply { init(Cipher.ENCRYPT_MODE, secret()) }
-        return Base64.encodeToString(c.iv + c.doFinal(text.toByteArray()), Base64.NO_WRAP)
-    }
-
-    fun open(sealed: String): String {
-        val b = Base64.decode(sealed, Base64.NO_WRAP)
-        val c = Cipher.getInstance(MODE).apply { init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, b, 0, 12)) }
-        return String(c.doFinal(b, 12, b.size - 12))
-    }
-
-    private companion object {
-        const val ALIAS = "duck"
-        const val MODE = "AES/GCM/NoPadding"
     }
 }

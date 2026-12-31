@@ -2,22 +2,21 @@ package io.github.nomadcxx.duck
 
 import android.content.Intent
 import android.net.Uri
-import androidx.core.net.toUri
-import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -26,7 +25,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -35,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
 import java.time.LocalDate
 import java.util.Locale
 
@@ -47,19 +50,37 @@ fun DuckModel.homeRows(): List<String> {
     return defaults.orderedBy(layout.rows)
 }
 
+@Composable
+private fun HomeFilterBar(kind: Kind?, books: Boolean, hasBooks: Boolean, choose: (Kind?) -> Unit, chooseBooks: () -> Unit) {
+    val fontScale = LocalDensity.current.fontScale
+    val narrow = LocalWindowInfo.current.containerDpSize.width < 360.dp
+    val scroll = hasBooks && (fontScale >= 1.3f || narrow)
+    val base = Modifier.padding(horizontal = 16.dp, vertical = 2.dp).selectableGroup()
+    if (scroll) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).then(base), Arrangement.spacedBy(8.dp)) {
+            listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
+                HomeFilterPill(name, !books && k == kind) { choose(k) }
+            }
+            if (hasBooks) HomeFilterPill("Books", books, onPick = chooseBooks)
+        }
+    } else {
+        Row(Modifier.fillMaxWidth().then(base), Arrangement.spacedBy(8.dp)) {
+            listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
+                HomeFilterPill(name, !books && k == kind, Modifier.weight(1f)) { choose(k) }
+            }
+            if (hasBooks) HomeFilterPill("Books", books, Modifier.weight(1f), onPick = chooseBooks)
+        }
+    }
+}
+
 /** The front page: what is trending, coming up, newly added, and what to add next. */
 @Composable
 fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> Unit, chooseBooks: () -> Unit = {}, edit: () -> Unit, toTab: (Tab) -> Unit) {
     val p = LocalPalette.current
-    val hasBooks = m.abook?.configured == true
+    val hasBooks = m.abookReady
     if (books && hasBooks) {
         Column(Modifier.fillMaxSize()) {
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp)) {
-                listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
-                    HomeFilterPill(name, false, Modifier.weight(1f)) { choose(k) }
-                }
-                HomeFilterPill("Books", true, Modifier.weight(1f), chooseBooks)
-            }
+            HomeFilterBar(kind, books = true, hasBooks = true, choose = choose, chooseBooks = chooseBooks)
             AudiobooksFeed(m)
         }
         return
@@ -71,46 +92,48 @@ fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> U
     val height = width * 1.5f
     Pull({ m.readHome(again = true)?.join() }) { LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item("about") {
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp)) {
-                listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
-                    HomeFilterPill(name, k == kind, Modifier.weight(1f)) { choose(k) }
-                }
-                if (hasBooks) HomeFilterPill("Books", false, Modifier.weight(1f), chooseBooks)
-            }
+            HomeFilterBar(kind, books = false, hasBooks = hasBooks, choose = choose, chooseBooks = chooseBooks)
         }
         val h = m.home
         val coming = h.coming.filter { kind == null || it.place.kind == kind }
         val added = h.added.filter { kind == null || it.place.kind == kind }
         val top = h.shelves.firstOrNull { (kind == null || it.kind == kind) && it.name.startsWith("Trending") }?.picks.orEmpty().filter { it.backdrop.isNotEmpty() }.take(6)
         val shelves = h.shelves.filter { kind == null || it.kind == kind }.associateBy { it.name }
-        val healthIssues = if (kind == null) m.arr.toSortedMap().flatMap { (k, a) -> a.health.filter { it.type != "ok" }.map { k.label to it.message } } else emptyList()
-        val items = m.live.queue?.items.orEmpty()
-        val needs = items.count { it.needsPassword } + m.arr.values.sumOf { a -> a.queue.count { it.stuck } } + m.torrents.count { it.broken } + m.tasks.size
-        val activeDownloads = items.size + m.torrents.size > 0 || m.live.queue?.paused == true || needs > 0
         if (menu.problem != null) item("menuError") { Waiting(menu, "") }
         for (name in m.homeRows() - m.hidden) when (name) {
-            "Banner" -> if (top.isNotEmpty()) item(name) { Box(Modifier.padding(top = 6.dp, bottom = 8.dp)) { Stage(m, top) } }
+            "Banner" -> if (top.isNotEmpty()) item(name) { Box(Modifier.padding(top = 4.dp, bottom = 8.dp)) { Stage(m, top) } }
             "Streaming on" -> if (source != null && kind != null) menu.value?.second?.let { providers ->
-                item(name) { Section(name); Strip(providers) { x -> Chip(x.name, false) { m.open(Place.Browse(x.name, kind, source.streamingOn(kind, x.id))) } } }
+                item(name) {
+                    Section(name)
+                    Strip(providers, key = { it.id }) { x ->
+                        Chip(x.name, false, role = Role.Button) { m.open(Place.Browse(x.name, kind, source.streamingOn(kind, x.id))) }
+                    }
+                }
             }
             "Genres" -> if (source != null && kind != null) menu.value?.first?.let { genres ->
-                item(name) { Section(name); Strip(genres) { x -> Chip(x.name, false) { m.open(Place.Browse(x.name, kind, source.ofGenre(kind, x.id))) } } }
+                item(name) {
+                    Section(name)
+                    Strip(genres, key = { it.id }) { x ->
+                        Chip(x.name, false, role = Role.Button) { m.open(Place.Browse(x.name, kind, source.ofGenre(kind, x.id))) }
+                    }
+                }
             }
             "Coming up", "Just added" -> {
                 val dates = if (name == "Coming up") coming else added
                 if (dates.isNotEmpty()) item(name) {
                     Section(name)
-                    Strip(dates) { d ->
+                    Strip(dates, key = { "${it.place.kind}:${it.place.id}:${it.day}:${it.detail}" }) { d ->
                         val info = if (name == "Coming up") "${shortDay(d.day)}, ${d.detail}" else d.detail
                         Card(d.title, info, { m.open(d.place) }, width) { Cover(m, d.place, d.place.kind.tile, width, height) }
                     }
                 }
             }
-            "Status" -> if (kind == null && activeDownloads && (m.has(Kind.NZBduck) || m.has(Kind.QBittorrent))) {
-                item(name) { Status(m, toTab) }
+            // Isolated composable items so 2s queue/torrent polling never recomposes the entire Home LazyColumn.
+            "Status" -> if (kind == null && (m.has(Kind.NZBduck) || m.has(Kind.QBittorrent))) {
+                item(name) { HomeStatusSection(m, toTab) }
             }
-            "Server health" -> if (kind == null && healthIssues.isNotEmpty()) {
-                item(name) { HealthCard(healthIssues) { toTab(Tab.Services) } }
+            "Server health" -> if (kind == null) {
+                item(name) { HomeHealthSection(m) { toTab(Tab.Services) } }
             }
             "Space" -> if (kind == null && h.disks.isNotEmpty()) item(name) { Space(h.disks) }
             else -> shelves[name]?.let { s -> item(name) {
@@ -118,7 +141,7 @@ fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> U
                     Text(name, Modifier.weight(1f).semantics { heading() }, p.text, style = Type.section)
                     Text("Show all", color = p.text2, style = Type.small)
                 }
-                Strip(s.picks.take(15)) { x -> PickCard(m, x, width) }
+                Strip(s.picks.take(15), key = { "${it.kind}:${it.tmdb}:${it.tvdb}:${it.title}" }) { x -> PickCard(m, x, width) }
             } }
         }
         h.problems.forEach { why -> item(why) { Text(why, Modifier.padding(20.dp, 10.dp), p.text2, style = Type.small) } }
@@ -140,11 +163,17 @@ fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> U
 private val WIDE = 112.dp
 
 @Composable
-private fun HomeFilterPill(text: String, on: Boolean, modifier: Modifier = Modifier, pick: () -> Unit) {
+private fun HomeFilterPill(text: String, on: Boolean, modifier: Modifier = Modifier, onPick: () -> Unit) {
     val p = LocalPalette.current
     Box(
-        modifier.height(36.dp).clip(RoundedCornerShape(11.dp)).background(if (on) p.tint else p.high)
-            .selectable(on, role = Role.RadioButton, onClick = pick).padding(horizontal = 8.dp),
+        modifier
+            .heightIn(min = 48.dp)
+            .selectable(on, role = Role.RadioButton, onClick = onPick)
+            .padding(vertical = 6.dp)
+            .heightIn(min = 36.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(if (on) p.tint else p.high)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         Alignment.Center,
     ) {
         Text(
@@ -153,8 +182,16 @@ private fun HomeFilterPill(text: String, on: Boolean, modifier: Modifier = Modif
             style = Type.label.copy(fontSize = 13.sp, lineHeight = 17.sp),
             textAlign = TextAlign.Center,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+@Composable
+private fun HomeHealthSection(m: DuckModel, open: () -> Unit) {
+    val issues = m.arr.toSortedMap().flatMap { (k, a) -> a.health.filter { it.type != "ok" }.map { k.label to it.message } }
+    if (issues.isEmpty()) return
+    HealthCard(issues, open)
 }
 
 @Composable
@@ -190,6 +227,15 @@ private fun Space(disks: List<Disk>) {
             }
         }
     }
+}
+
+@Composable
+private fun HomeStatusSection(m: DuckModel, open: (Tab) -> Unit) {
+    val items = m.live.queue?.items.orEmpty()
+    val needs = items.count { it.needsPassword } + m.arr.values.sumOf { a -> a.queue.count { it.stuck } } + m.torrents.count { it.broken } + m.tasks.size
+    val activeDownloads = items.size + m.torrents.size > 0 || m.live.queue?.paused == true || needs > 0
+    if (!activeDownloads) return
+    Status(m, open)
 }
 
 @Composable
@@ -233,8 +279,10 @@ private fun Status(m: DuckModel, open: (Tab) -> Unit) {
 }
 
 @Composable
-private fun <T> Strip(list: List<T>, card: @Composable (T) -> Unit) =
-    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) { items(list) { card(it) } }
+private fun <T> Strip(list: List<T>, key: ((T) -> Any)? = null, card: @Composable (T) -> Unit) =
+    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (key != null) items(list, key = key) { card(it) } else items(list) { card(it) }
+    }
 
 @Composable
 private fun Card(title: String, detail: String, open: () -> Unit, width: Dp = WIDE, art: @Composable () -> Unit) {
@@ -272,6 +320,7 @@ fun BrowsePage(m: DuckModel, place: Place.Browse) {
     val near by remember { derivedStateOf { (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= picks.size - 9 } }
     LaunchedEffect(near, next, round) {
         if (next == 0 || !near) return@LaunchedEffect
+        problem = null
         problem = attempt {
             val (more, goesOn) = m.tmdb?.page(place.path, place.kind, next) ?: return@attempt
             // Popularity moves while paging, so a title can come twice.
@@ -281,7 +330,7 @@ fun BrowsePage(m: DuckModel, place: Place.Browse) {
     }
     PageTop(m, place.name)
     LazyVerticalGrid(GridCells.Adaptive(104.dp), Modifier.fillMaxSize(), grid, PaddingValues(16.dp, 4.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        items(picks) { x -> BoxWithConstraints { PickCard(m, x, maxWidth) } }
+        items(picks, key = { "${it.kind}:${it.tmdb}:${it.tvdb}:${it.title}" }) { x -> BoxWithConstraints { PickCard(m, x, maxWidth) } }
         if (problem != null || next > 0) item("more", { GridItemSpan(maxLineSpan) }) { Waiting(Loaded(null, problem) { round++ }, "Reading more") }
         else if (picks.isEmpty()) item("none", { GridItemSpan(maxLineSpan) }) { Empty("Nothing here", "This list is empty right now.") }
     }
@@ -289,7 +338,7 @@ fun BrowsePage(m: DuckModel, place: Place.Browse) {
 
 @Composable
 fun PickGrid(m: DuckModel, picks: List<Pick>) = LazyVerticalGrid(GridCells.Adaptive(104.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-    items(picks) { x -> BoxWithConstraints { PickCard(m, x, maxWidth) } }
+    items(picks, key = { "${it.kind}:${it.tmdb}:${it.tvdb}:${it.title}" }) { x -> BoxWithConstraints { PickCard(m, x, maxWidth) } }
 }
 
 /** The top of a list, large, one at a time. */
@@ -303,14 +352,14 @@ private fun Stage(m: DuckModel, picks: List<Pick>) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(24.dp)).clickable(role = Role.Button) { m.open(Place.Preview(x)) }) {
             Poster(x.backdrop, null, x.backdrop, x.kind.tile, Modifier.fillMaxSize())
             // Dark in both themes, because the words sit on the picture.
-            Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(0.35f to androidx.compose.ui.graphics.Color.Transparent, 1f to androidx.compose.ui.graphics.Color(0xE6111318))))
+            Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color(0xE6111318))))
             Row(Modifier.padding(14.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xD9111318)).padding(10.dp, 6.dp),
                 Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
                 Icon(if (x.kind == Kind.Sonarr) Icons.tv else Icons.film, null, Modifier.size(16.dp), Color.White)
                 Text("Trending ${x.kind.one}", color = Color.White, style = Type.tab)
             }
             Column(Modifier.align(Alignment.BottomStart).padding(18.dp, 14.dp)) {
-                Text(x.title, color = androidx.compose.ui.graphics.Color(0xFFF1F4F9), style = Type.heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(x.title, color = Color(0xFFF1F4F9), style = Type.heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(x.facts(m), Modifier.weight(1f), Color(0xFFF1F4F9), style = Type.small)
                     if (picks.size > 1) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -336,7 +385,7 @@ fun PersonPage(m: DuckModel, id: Long, name: String) {
     val work = remember(who) { who.credits.cast.filter { it.poster.isNotEmpty() && it.type in setOf("movie", "tv") }.distinctBy { it.type to it.id }.sortedByDescending { it.popularity }.map { it.pick(if (it.type == "tv") Kind.Sonarr else Kind.Radarr) } }
     LazyVerticalGrid(GridCells.Adaptive(104.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (who.biography.isNotEmpty()) item("bio", { GridItemSpan(maxLineSpan) }) { Text(who.biography, color = p.text2, style = Type.body, maxLines = 6, overflow = TextOverflow.Ellipsis) }
-        items(work) { x -> BoxWithConstraints { PickCard(m, x, maxWidth) } }
+        items(work, key = { "${it.kind}:${it.tmdb}:${it.title}" }) { x -> BoxWithConstraints { PickCard(m, x, maxWidth) } }
     }
 }
 
@@ -350,13 +399,15 @@ fun More(m: DuckModel, kind: Kind, d: TmdbDetail) {
         if (d.credits.cast.isNotEmpty()) {
             Text("Cast", Modifier.padding(top = 18.dp, bottom = 10.dp), p.text, style = Type.section)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(d.credits.cast.take(20)) { c -> Card(c.name, c.character, { m.open(Place.Person(c.id, c.name)) }, 88.dp) { Poster(tmdbPicture(c.photo, "w185"), null, "face${c.id}", "", Modifier.size(88.dp, 116.dp)) } }
+                items(d.credits.cast.take(20), key = { it.id }) { c -> Card(c.name, c.character, { m.open(Place.Person(c.id, c.name)) }, 88.dp) { Poster(tmdbPicture(c.photo, "w185"), null, "face${c.id}", "", Modifier.size(88.dp, 116.dp)) } }
             }
         }
         val like = d.recommendations.results.filter { it.poster.isNotEmpty() }
         if (like.isNotEmpty()) {
             Text("More like this", Modifier.padding(top = 18.dp, bottom = 10.dp), p.text, style = Type.section)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) { items(like) { PickCard(m, it.pick(kind)) } }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(like, key = { "${it.id}:${it.title}" }) { PickCard(m, it.pick(kind)) }
+            }
         }
     }
 }

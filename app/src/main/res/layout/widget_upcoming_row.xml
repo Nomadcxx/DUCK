@@ -69,7 +69,7 @@
         android:paddingTop="3dp"
         android:paddingEnd="7dp"
         android:paddingBottom="3dp"
-        android:textColor="@color/widget_usenet"
+        android:textColor="@color/widget_usenet_text"
         android:textSize="11sp"
         android:textStyle="bold"
         android:visibility="gone" />

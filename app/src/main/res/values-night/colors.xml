@@ -8,8 +8,9 @@
     <color name="widget_radarr">#C4B5FD</color>
     <color name="widget_usenet">#F97316</color>
     <color name="widget_torrent">#38BDF8</color>
-    <color name="widget_good">#34D399</color>
-    <color name="widget_bad">#F87171</color>
+    <color name="widget_usenet_text">#FFCCB0</color>
+    <color name="widget_good_text">#A7F3D0</color>
+    <color name="widget_bad_text">#FECACA</color>
     <color name="widget_badge_bg">#33F97316</color>
     <color name="widget_good_bg">#2934D399</color>
     <color name="widget_bad_bg">#29F87171</color>

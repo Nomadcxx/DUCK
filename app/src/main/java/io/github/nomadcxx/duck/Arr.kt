@@ -1,4 +1,6 @@
 package io.github.nomadcxx.duck
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -308,3 +310,24 @@ suspend fun coming(arrs: List<Api>, from: LocalDate, to: LocalDate, zone: ZoneId
             Dated(day, Place.OfTitle(api.kind, t.id), t.title, how, if (t.hasFile) "On disk" else "")
         }
     }.sortedBy { it.day }
+
+/** Fetches upcoming items concurrently per manager so one offline service never breaks the other's calendar. */
+suspend fun comingIsolated(arrs: List<Api>, from: LocalDate, to: LocalDate, zone: ZoneId = ZoneId.systemDefault()): Pair<List<Dated>, List<String>> = coroutineScope {
+    val results = arrs.map { api ->
+        async {
+            try {
+                coming(listOf(api), from, to, zone) to null
+            } catch (e: Refused) {
+                emptyList<Dated>() to (e.message ?: "${api.kind.label} refused the request.")
+            } catch (e: Unreachable) {
+                emptyList<Dated>() to (e.message ?: "${api.kind.label} did not answer.")
+            }
+        }
+    }.map { it.await() }
+    val items = results.flatMap { it.first }.sortedBy { it.day }
+    val problems = results.mapNotNull { it.second }
+    if (items.isEmpty() && problems.size == arrs.size && problems.isNotEmpty()) {
+        throw Unreachable(problems.joinToString(" "))
+    }
+    items to problems
+}

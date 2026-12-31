@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -19,13 +20,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
@@ -44,8 +50,9 @@ fun AbookCard(m: DuckModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var editing by remember { mutableStateOf(false) }
+    var confirmingRemove by remember { mutableStateOf(false) }
     val cfg = m.abook
-    val active = cfg?.configured == true
+    val active = m.abookReady
 
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp),
@@ -68,7 +75,7 @@ fun AbookCard(m: DuckModel) {
                 )
             }
         }
-        if (active) {
+        if (active && cfg != null) {
             val indexers = buildList {
                 if (cfg.hasNzbKing) add("NZBKing")
                 add("NZBIndex")
@@ -90,12 +97,7 @@ fun AbookCard(m: DuckModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Pill(if (active) "Settings" else "Configure", Modifier.weight(1f), main = !active) { editing = true }
             if (active) {
-                Pill("Remove") {
-                    scope.launch {
-                        m.saveAbook(null)
-                        m.notice = Notice("Removed abook.link")
-                    }
-                }
+                Pill("Remove") { confirmingRemove = true }
             } else {
                 Pill("Open site") {
                     try {
@@ -108,29 +110,136 @@ fun AbookCard(m: DuckModel) {
         }
     }
     if (editing) AbookSetupSheet(m) { editing = false }
+    if (confirmingRemove) {
+        Confirm(
+            "Remove abook.link?",
+            "DUCK forgets your abook.link API key and optional NZBKing / EasyNews accounts. Your accounts themselves are not changed.",
+            "Remove",
+            close = { confirmingRemove = false },
+        ) {
+            scope.launch {
+                m.saveAbook(null)
+                m.notice = Notice("Removed abook.link")
+            }
+        }
+    }
 }
 
 @Composable
 private fun AbookSetupSheet(m: DuckModel, close: () -> Unit) {
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
-    val existing = m.abook ?: AbookConfig()
-    var apiKey by remember { mutableStateOf(existing.apiKey) }
-    var endpoint by remember { mutableStateOf(existing.endpoint.ifEmpty { "https://abook.link/" }) }
-    var category by remember { mutableStateOf(existing.category.ifEmpty { "audio" }) }
-    var kingUser by remember { mutableStateOf(existing.nzbKingUser) }
-    var kingPass by remember { mutableStateOf(existing.nzbKingPass) }
-    var easyUser by remember { mutableStateOf(existing.easyNewsUser) }
-    var easyPass by remember { mutableStateOf(existing.easyNewsPass) }
-    var showAdvanced by remember { mutableStateOf(existing.hasNzbKing || existing.hasEasyNews) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val existing = m.abook
+    val hasExistingKey = existing?.configured == true
+    val hasExistingKing = existing?.hasNzbKing == true
+    val hasExistingEasy = existing?.hasEasyNews == true
+
+    // Never pre-fill stored secrets into editable fields; blank keeps the saved secret.
+    var apiKey by remember { mutableStateOf("") }
+    var showApiKey by remember { mutableStateOf(false) }
+    var endpoint by remember { mutableStateOf(existing?.endpoint?.ifEmpty { "https://abook.link/" } ?: "https://abook.link/") }
+    var category by remember { mutableStateOf(existing?.category?.ifEmpty { "audio" } ?: "audio") }
+    var kingUser by remember { mutableStateOf(existing?.nzbKingUser.orEmpty()) }
+    var kingPass by remember { mutableStateOf("") }
+    var showKingPass by remember { mutableStateOf(false) }
+    var dropKing by remember { mutableStateOf(false) }
+    var easyUser by remember { mutableStateOf(existing?.easyNewsUser.orEmpty()) }
+    var easyPass by remember { mutableStateOf("") }
+    var showEasyPass by remember { mutableStateOf(false) }
+    var dropEasy by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(hasExistingKing || hasExistingEasy) }
     var saving by remember { mutableStateOf(false) }
+
     var error by remember { mutableStateOf<String?>(null) }
+    var apiKeyError by remember { mutableStateOf<String?>(null) }
+    var kingError by remember { mutableStateOf<String?>(null) }
+    var easyError by remember { mutableStateOf<String?>(null) }
+    var endpointError by remember { mutableStateOf<String?>(null) }
 
     val knownCats = remember(m.categories) {
         (listOf("audio") + m.categories).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     }
 
-    Sheet(close) {
+    fun clearErrors() {
+        error = null; apiKeyError = null; kingError = null; easyError = null; endpointError = null
+    }
+
+    fun submit() {
+        if (saving) return
+        keyboard?.hide()
+        clearErrors()
+
+        val effectiveKey = apiKey.trim().ifEmpty { existing?.apiKey.orEmpty() }
+        if (!isValidAbookApiKey(effectiveKey)) {
+            apiKeyError = if (effectiveKey.isEmpty()) "Enter your abook.link API key." else "API key should start with abook_ and contain no spaces."
+            return
+        }
+
+        val finalKingUser = if (dropKing) "" else kingUser.trim()
+        val finalKingPass = when {
+            dropKing -> ""
+            kingPass.isNotEmpty() -> kingPass
+            hasExistingKing && finalKingUser.isNotEmpty() -> existing.nzbKingPass
+            else -> ""
+        }
+        if (finalKingUser.isNotBlank() xor finalKingPass.isNotBlank()) {
+            showAdvanced = true
+            kingError = "Enter both NZBKing username and password, or leave both blank."
+            return
+        }
+
+        val finalEasyUser = if (dropEasy) "" else easyUser.trim()
+        val finalEasyPass = when {
+            dropEasy -> ""
+            easyPass.isNotEmpty() -> easyPass
+            hasExistingEasy && finalEasyUser.isNotEmpty() -> existing.easyNewsPass
+            else -> ""
+        }
+        if (finalEasyUser.isNotBlank() xor finalEasyPass.isNotBlank()) {
+            showAdvanced = true
+            easyError = "Enter both EasyNews username and password, or leave both blank."
+            return
+        }
+
+        val cleanHost = endpoint.trim().ifEmpty { "https://abook.link/" }
+        val hostCheck = try {
+            parseAddress(cleanHost, requireHttps = false)
+            null
+        } catch (e: AddressProblem) {
+            e.message ?: "Invalid host address."
+        }
+        if (hostCheck != null) {
+            showAdvanced = true
+            endpointError = hostCheck
+            return
+        }
+
+        saving = true
+        scope.launch {
+            val cfg = AbookConfig(
+                endpoint = cleanHost,
+                apiKey = effectiveKey,
+                category = category.trim().ifEmpty { "audio" },
+                nzbKingUser = finalKingUser,
+                nzbKingPass = finalKingPass,
+                easyNewsUser = finalEasyUser,
+                easyNewsPass = finalEasyPass,
+            )
+            val problem = m.saveAbook(cfg)
+            saving = false
+            if (problem == null) {
+                m.notice = Notice("Connected abook.link")
+                close()
+            } else {
+                error = problem
+            }
+        }
+    }
+
+    val canSubmit = !saving && (apiKey.isNotBlank() || hasExistingKey)
+
+    Sheet(close = { if (!saving) close() }, canDismiss = !saving) {
         Column(
             Modifier.fillMaxWidth(),
             Arrangement.spacedBy(10.dp),
@@ -144,15 +253,29 @@ private fun AbookSetupSheet(m: DuckModel, close: () -> Unit) {
             )
             OutlinedTextField(
                 value = apiKey,
-                onValueChange = { apiKey = it; error = null },
+                onValueChange = { apiKey = it; apiKeyError = null; error = null },
                 label = { Text("abook.link API key (abook_…)") },
+                isError = apiKeyError != null,
+                supportingText = {
+                    when {
+                        apiKeyError != null -> Text(apiKeyError!!)
+                        hasExistingKey -> Text("Leave blank to keep your saved API key.")
+                    }
+                },
+                trailingIcon = if (apiKey.isNotEmpty()) ({
+                    TextButton({ showApiKey = !showApiKey }) { Text(if (showApiKey) "Hide" else "Show", color = p.text) }
+                }) else null,
                 singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Next,
+                ),
                 modifier = Modifier.fillMaxWidth(),
             )
-            Text("NZBduck category", Modifier.padding(start = 6.dp, top = 4.dp), p.text, style = Type.section)
-            Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+            Text("NZBduck category", Modifier.padding(start = 6.dp, top = 4.dp).semantics { heading() }, p.text, style = Type.section)
+            Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(), Arrangement.spacedBy(8.dp)) {
                 knownCats.forEach { cat ->
                     Chip(cat, category.equals(cat, ignoreCase = true), slim = true) { category = cat }
                 }
@@ -162,6 +285,11 @@ private fun AbookSetupSheet(m: DuckModel, close: () -> Unit) {
                 onValueChange = { category = it },
                 label = { Text("Category name") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    autoCorrectEnabled = false,
+                    imeAction = if (showAdvanced) ImeAction.Next else ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(onDone = { if (canSubmit) submit() }),
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
@@ -173,52 +301,95 @@ private fun AbookSetupSheet(m: DuckModel, close: () -> Unit) {
             SheetRow(
                 Icons.tune,
                 if (showAdvanced) "Hide NZBKing, EasyNews & host" else "NZBKing, EasyNews & custom host",
-                if (kingUser.isNotBlank() || easyUser.isNotBlank()) "Configured" else "Optional",
+                if ((!dropKing && (kingUser.isNotBlank() || hasExistingKing)) || (!dropEasy && (easyUser.isNotBlank() || hasExistingEasy))) "Configured" else "Optional",
             ) { showAdvanced = !showAdvanced }
 
             if (showAdvanced) {
                 Text("NZBKing (free account)", Modifier.padding(start = 6.dp, top = 4.dp), p.text, style = Type.section)
-                OutlinedTextField(
-                    value = kingUser,
-                    onValueChange = { kingUser = it; error = null },
-                    label = { Text("NZBKing username") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = kingPass,
-                    onValueChange = { kingPass = it; error = null },
-                    label = { Text("NZBKing password") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (hasExistingKing) {
+                    Tick("Remove saved NZBKing account", dropKing) {
+                        dropKing = it
+                        if (it) { kingUser = ""; kingPass = ""; kingError = null }
+                    }
+                }
+                if (!dropKing) {
+                    OutlinedTextField(
+                        value = kingUser,
+                        onValueChange = { kingUser = it; kingError = null; error = null },
+                        label = { Text("NZBKing username") },
+                        isError = kingError != null,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Next),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = kingPass,
+                        onValueChange = { kingPass = it; kingError = null; error = null },
+                        label = { Text("NZBKing password") },
+                        isError = kingError != null,
+                        supportingText = {
+                            when {
+                                kingError != null -> Text(kingError!!)
+                                hasExistingKing -> Text("Leave blank to keep saved password.")
+                            }
+                        },
+                        trailingIcon = if (kingPass.isNotEmpty()) ({
+                            TextButton({ showKingPass = !showKingPass }) { Text(if (showKingPass) "Hide" else "Show", color = p.text) }
+                        }) else null,
+                        singleLine = true,
+                        visualTransformation = if (showKingPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Next),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
                 Text("EasyNews (optional)", Modifier.padding(start = 6.dp, top = 4.dp), p.text, style = Type.section)
-                OutlinedTextField(
-                    value = easyUser,
-                    onValueChange = { easyUser = it; error = null },
-                    label = { Text("EasyNews username") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = easyPass,
-                    onValueChange = { easyPass = it; error = null },
-                    label = { Text("EasyNews password") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (hasExistingEasy) {
+                    Tick("Remove saved EasyNews account", dropEasy) {
+                        dropEasy = it
+                        if (it) { easyUser = ""; easyPass = ""; easyError = null }
+                    }
+                }
+                if (!dropEasy) {
+                    OutlinedTextField(
+                        value = easyUser,
+                        onValueChange = { easyUser = it; easyError = null; error = null },
+                        label = { Text("EasyNews username") },
+                        isError = easyError != null,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Next),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = easyPass,
+                        onValueChange = { easyPass = it; easyError = null; error = null },
+                        label = { Text("EasyNews password") },
+                        isError = easyError != null,
+                        supportingText = {
+                            when {
+                                easyError != null -> Text(easyError!!)
+                                hasExistingEasy -> Text("Leave blank to keep saved password.")
+                            }
+                        },
+                        trailingIcon = if (easyPass.isNotEmpty()) ({
+                            TextButton({ showEasyPass = !showEasyPass }) { Text(if (showEasyPass) "Hide" else "Show", color = p.text) }
+                        }) else null,
+                        singleLine = true,
+                        visualTransformation = if (showEasyPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Next),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
                 OutlinedTextField(
                     value = endpoint,
-                    onValueChange = { endpoint = it; error = null },
+                    onValueChange = { endpoint = it; endpointError = null; error = null },
                     label = { Text("abook.link host") },
+                    isError = endpointError != null,
+                    supportingText = endpointError?.let { msg -> { Text(msg) } },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (canSubmit) submit() }),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -226,7 +397,8 @@ private fun AbookSetupSheet(m: DuckModel, close: () -> Unit) {
             error?.let { msg ->
                 Text(
                     msg,
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.badBg).padding(12.dp),
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.badBg).padding(12.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                     p.badText,
                     style = Type.small,
                 )
@@ -234,33 +406,7 @@ private fun AbookSetupSheet(m: DuckModel, close: () -> Unit) {
 
             Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.spacedBy(8.dp)) {
                 Pill("Cancel", Modifier.weight(1f), enabled = !saving, onClick = close)
-                Pill(if (saving) "Checking…" else "Save & verify", Modifier.weight(1f), main = true, enabled = !saving && apiKey.isNotBlank()) {
-                    val hasHalfKing = kingUser.isNotBlank() xor kingPass.isNotBlank()
-                    val hasHalfEasy = easyUser.isNotBlank() xor easyPass.isNotBlank()
-                    if (hasHalfKing) { error = "Enter both NZBKing username and password, or leave both blank."; return@Pill }
-                    if (hasHalfEasy) { error = "Enter both EasyNews username and password, or leave both blank."; return@Pill }
-                    saving = true
-                    error = null
-                    scope.launch {
-                        val cfg = AbookConfig(
-                            endpoint = endpoint.trim().ifEmpty { "https://abook.link/" },
-                            apiKey = apiKey.trim(),
-                            category = category.trim().ifEmpty { "audio" },
-                            nzbKingUser = kingUser.trim(),
-                            nzbKingPass = kingPass,
-                            easyNewsUser = easyUser.trim(),
-                            easyNewsPass = easyPass,
-                        )
-                        val problem = m.saveAbook(cfg)
-                        saving = false
-                        if (problem == null) {
-                            m.notice = Notice("Connected abook.link")
-                            close()
-                        } else {
-                            error = problem
-                        }
-                    }
-                }
+                Pill(if (saving) "Checking…" else "Save & verify", Modifier.weight(1f), main = true, enabled = canSubmit, onClick = ::submit)
             }
         }
     }
@@ -270,72 +416,54 @@ private fun AbookSetupSheet(m: DuckModel, close: () -> Unit) {
 @Composable
 fun AudiobooksFeed(m: DuckModel) {
     val p = LocalPalette.current
-    val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
 
-    var boardName by rememberSaveable { mutableStateOf(AbookBoard.SciFi.name) }
-    val board = remember(boardName) { AbookBoard.entries.find { it.name == boardName } ?: AbookBoard.SciFi }
-    var query by rememberSaveable { mutableStateOf("") }
-    var activeQuery by rememberSaveable { mutableStateOf("") }
-    var searchResults by remember { mutableStateOf<List<AbookEntry>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
-    var loadingMore by remember { mutableStateOf(false) }
-    var problem by remember { mutableStateOf<String?>(null) }
-
+    val board = m.abookBoard
+    val query = m.abookSearchQuery
+    val activeQuery = m.abookActiveQuery
     val boardItems = m.abookBoards[board].orEmpty()
     val canLoadMore = activeQuery.isEmpty() && !m.abookCursors[board].isNullOrEmpty()
-    val shown = if (activeQuery.isNotEmpty()) searchResults else boardItems
+    val shown = if (activeQuery.isNotEmpty()) m.abookSearchResults else boardItems
+    val loading = if (activeQuery.isNotEmpty()) m.abookSearching else m.abookBoardLoading
+    val problem = if (activeQuery.isNotEmpty()) m.abookSearchProblem else m.abookBoardProblem
 
-    suspend fun fetchBoard(target: AbookBoard, force: Boolean = false) {
-        if (!force && m.abookBoards[target] != null) return
-        loading = true
-        problem = null
-        problem = attempt { m.loadAbookBoard(target, more = false) }
-        loading = false
-    }
-
-    suspend fun runSearch(text: String) {
-        val clean = text.trim()
-        if (clean.isEmpty()) {
-            activeQuery = ""
-            searchResults = emptyList()
-            fetchBoard(board, force = false)
-            return
+    LaunchedEffect(m.abook, board) {
+        if (m.abookReady && m.abookActiveQuery.isEmpty() && m.abookBoards[board] == null && !m.abookBoardLoading) {
+            m.selectAbookBoard(board, force = false)
         }
-        activeQuery = clean
-        loading = true
-        problem = null
-        problem = attempt { searchResults = m.searchAbooks(clean) }
-        loading = false
-    }
-
-    LaunchedEffect(board, m.abook) {
-        if (activeQuery.isEmpty()) fetchBoard(board, force = false)
     }
 
     Pull({
-        if (activeQuery.isNotEmpty()) runSearch(activeQuery) else fetchBoard(board, force = true)
+        if (activeQuery.isNotEmpty()) m.runAbookSearch(activeQuery) else m.selectAbookBoard(board, force = true)
     }) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item("search") {
                 OutlinedTextField(
                     value = query,
-                    onValueChange = { query = it },
+                    onValueChange = { m.updateAbookSearchQuery(it) },
                     placeholder = { Text("Search abook.link audiobooks") },
                     singleLine = true,
                     leadingIcon = { Icon(Icons.search, null, Modifier.size(18.dp), p.text2) },
                     trailingIcon = {
-                        if (query.isNotEmpty() || activeQuery.isNotEmpty()) {
-                            IconButton({
-                                query = ""
-                                scope.launch { runSearch("") }
-                            }) { Icon(Icons.cross, "Clear search", Modifier.size(18.dp), p.text2) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (query.isNotBlank() && query.trim() != activeQuery) {
+                                IconButton({
+                                    keyboard?.hide()
+                                    m.runAbookSearch(query)
+                                }) { Icon(Icons.search, "Search audiobooks", Modifier.size(18.dp), p.orangeInk) }
+                            }
+                            if (query.isNotEmpty() || activeQuery.isNotEmpty()) {
+                                IconButton({
+                                    keyboard?.hide()
+                                    m.clearAbookSearch()
+                                }) { Icon(Icons.cross, "Clear search", Modifier.size(18.dp), p.text2) }
+                            }
                         }
                     },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = {
                         keyboard?.hide()
-                        scope.launch { runSearch(query) }
+                        m.runAbookSearch(query)
                     }),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
@@ -344,14 +472,14 @@ fun AudiobooksFeed(m: DuckModel) {
 
             item("boards") {
                 Row(
-                    Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+                    Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 2.dp),
                     Arrangement.spacedBy(8.dp),
                 ) {
                     AbookBoard.entries.forEach { b ->
                         Chip(b.label, activeQuery.isEmpty() && b == board, slim = true) {
-                            query = ""
-                            activeQuery = ""
-                            boardName = b.name
+                            keyboard?.hide()
+                            m.clearAbookSearch()
+                            m.selectAbookBoard(b, force = false)
                         }
                     }
                 }
@@ -371,7 +499,7 @@ fun AudiobooksFeed(m: DuckModel) {
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text("${shown.size}", color = p.text2, style = Type.small)
+                        if (!loading) Text("${shown.size}", color = p.text2, style = Type.small)
                     }
                 }
             }
@@ -379,14 +507,13 @@ fun AudiobooksFeed(m: DuckModel) {
             problem?.let { err ->
                 item("error") {
                     Column(
-                        Modifier.padding(16.dp, 8.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.badBg).padding(16.dp),
+                        Modifier.padding(16.dp, 8.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.badBg).padding(16.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                         Arrangement.spacedBy(10.dp),
                     ) {
                         Text(err, color = p.badText, style = Type.body)
                         Pill("Try again") {
-                            scope.launch {
-                                if (activeQuery.isNotEmpty()) runSearch(activeQuery) else fetchBoard(board, force = true)
-                            }
+                            if (activeQuery.isNotEmpty()) m.runAbookSearch(activeQuery) else m.selectAbookBoard(board, force = true)
                         }
                     }
                 }
@@ -416,12 +543,8 @@ fun AudiobooksFeed(m: DuckModel) {
             if (canLoadMore) {
                 item("more") {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), Alignment.Center) {
-                        Pill(if (loadingMore) "Loading more…" else "Load more", enabled = !loadingMore) {
-                            loadingMore = true
-                            scope.launch {
-                                problem = attempt { m.loadAbookBoard(board, more = true) }
-                                loadingMore = false
-                            }
+                        Pill(if (m.abookBoardLoadingMore) "Loading more…" else "Load more", enabled = !m.abookBoardLoadingMore) {
+                            m.loadMoreAbookBoard(board)
                         }
                     }
                 }
@@ -430,6 +553,7 @@ fun AudiobooksFeed(m: DuckModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AudiobookRow(entry: AbookEntry, showBoard: Boolean, onOpen: () -> Unit) {
     val p = LocalPalette.current
@@ -457,7 +581,7 @@ private fun AudiobookRow(entry: AbookEntry, showBoard: Boolean, onOpen: () -> Un
                 entry.narrator.ifEmpty { null }?.let { "Narrated by $it" },
             ).joinToString(" · ")
             if (credits.isNotEmpty()) {
-                Text(credits, color = p.text2, style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(credits, color = p.text2, style = Type.small, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             val meta = buildList {
                 if (entry.format.isNotEmpty()) add(entry.format)
@@ -465,7 +589,10 @@ private fun AudiobookRow(entry: AbookEntry, showBoard: Boolean, onOpen: () -> Un
                 entry.publishedAt?.let { add(relativeDate(it)) }
             }
             if (meta.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     meta.forEachIndexed { idx, label ->
                         if (idx == 0 && entry.format.isNotEmpty()) {
                             Text(
@@ -486,37 +613,41 @@ private fun AudiobookRow(entry: AbookEntry, showBoard: Boolean, onOpen: () -> Un
 }
 
 /** Detail page for one abook.link audiobook with live Unlock -> Indexer Search -> NZBduck send flow. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit) {
+fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toServices: () -> Unit) {
     val p = LocalPalette.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val largeFont = LocalDensity.current.fontScale >= 1.5f
 
     var entry by remember(initial.id) { mutableStateOf(m.abookDetails[initial.id] ?: initial) }
     var loadingDetails by remember(initial.id) { mutableStateOf(!entry.detailed) }
     var detailProblem by remember(initial.id) { mutableStateOf<String?>(null) }
+    var detailRound by remember(initial.id) { mutableIntStateOf(0) }
 
-    var category by remember(initial.id, m.abook?.category) { mutableStateOf(m.abook?.category?.ifEmpty { "audio" } ?: "audio") }
-    var grabbing by remember(initial.id) { mutableStateOf(false) }
-    var sent by remember(initial.id) { mutableStateOf(false) }
-    var grabError by remember(initial.id) { mutableStateOf<String?>(null) }
-    val steps = remember(initial.id) { mutableStateListOf<GrabStep>() }
+    var category by rememberSaveable(initial.id, m.abook?.category) { mutableStateOf(m.abook?.category?.ifEmpty { "audio" } ?: "audio") }
+    var confirmResend by remember { mutableStateOf(false) }
 
+    val grab = m.abookGrabs[entry.id] ?: AbookGrabState()
+    val sent = grab.result != null
     val knownCats = remember(m.categories, category) {
         (listOf(category, "audio") + m.categories).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     }
 
-    LaunchedEffect(initial.id) {
-        if (!entry.detailed) {
+    LaunchedEffect(initial.id, detailRound) {
+        if (!entry.detailed || detailRound > 0) {
             loadingDetails = true
-            detailProblem = attempt { entry = m.loadAbookDetails(entry) }
-            loadingDetails = false
+            detailProblem = null
+            try {
+                detailProblem = attempt { entry = m.loadAbookDetails(entry) }
+            } finally {
+                loadingDetails = false
+            }
         }
     }
 
-    fun recordStep(step: GrabStep) {
-        val idx = steps.indexOfFirst { it.key == step.key }
-        if (idx >= 0) steps[idx] = step else steps += step
+    LaunchedEffect(grab.result) {
+        grab.result?.let { msg -> m.notice = Notice(msg) }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -527,23 +658,22 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item("hero") {
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low).padding(16.dp),
-                    Arrangement.spacedBy(14.dp),
-                    Alignment.Top,
-                ) {
-                    if (entry.coverUrl.isNotEmpty()) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context).data(entry.coverUrl).build(),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.size(96.dp).clip(RoundedCornerShape(14.dp)).background(p.high),
-                        )
-                    } else {
+                val coverBlock: @Composable () -> Unit = {
+                    Box(Modifier.size(96.dp).clip(RoundedCornerShape(14.dp))) {
                         Tile("audio", 96.dp, 96.dp)
+                        if (entry.coverUrl.isNotEmpty()) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(context).data(entry.coverUrl).build(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
-                    Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
-                        Text(entry.title, color = p.text, style = Type.title)
+                }
+                val infoBlock: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(entry.title, Modifier.semantics { heading() }, p.text, style = Type.title)
                         if (entry.author.isNotEmpty()) Text(entry.author, color = p.text2, style = Type.body)
                         if (entry.narrator.isNotEmpty()) Text("Narrated by ${entry.narrator}", color = p.text2, style = Type.small)
                         val facts = buildList {
@@ -554,8 +684,39 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit) {
                             entry.publishedAt?.let { add(relativeDate(it)) }
                         }
                         if (facts.isNotEmpty()) {
-                            Text(facts.joinToString(" · "), Modifier.padding(top = 4.dp), p.text2, style = Type.small)
+                            FlowRow(
+                                Modifier.padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                facts.forEach { fact ->
+                                    Text(
+                                        fact,
+                                        Modifier.clip(RoundedCornerShape(6.dp)).background(p.high).padding(horizontal = 7.dp, vertical = 2.dp),
+                                        p.text2,
+                                        style = Type.small,
+                                    )
+                                }
+                            }
                         }
+                    }
+                }
+                if (largeFont) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low).padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        coverBlock()
+                        infoBlock()
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low).padding(16.dp),
+                        Arrangement.spacedBy(14.dp),
+                        Alignment.Top,
+                    ) {
+                        coverBlock()
+                        Box(Modifier.weight(1f)) { infoBlock() }
                     }
                 }
             }
@@ -575,7 +736,14 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit) {
 
             detailProblem?.let { msg ->
                 item("detErr") {
-                    Text(msg, Modifier.padding(horizontal = 6.dp), p.text2, style = Type.small)
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.badBg).padding(14.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                        Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(msg, color = p.badText, style = Type.small)
+                        Pill("Try again") { detailRound++ }
+                    }
                 }
             }
 
@@ -586,47 +754,46 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit) {
                 ) {
                     if (!m.has(Kind.NZBduck)) {
                         Text("Connect NZBduck in Services to unlock and download audiobooks.", color = p.badText, style = Type.body)
+                        Pill("Open Services", Modifier.fillMaxWidth(), main = true, onClick = toServices)
                     } else {
-                        Text("NZBduck category", color = p.text, style = Type.section)
-                        Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+                        Text("NZBduck category", Modifier.semantics { heading() }, p.text, style = Type.section)
+                        Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(), Arrangement.spacedBy(8.dp)) {
                             knownCats.forEach { cat ->
                                 Chip(cat, category.equals(cat, ignoreCase = true), slim = true) { category = cat }
                             }
                         }
                         Pill(
                             text = when {
-                                grabbing -> "Unlocking & finding NZB…"
+                                grab.running -> "Unlocking & finding NZB…"
                                 sent -> "Send again to NZBduck"
                                 else -> "Unlock & send to NZBduck"
                             },
                             modifier = Modifier.fillMaxWidth(),
                             main = !sent,
-                            enabled = !grabbing,
+                            enabled = !grab.running,
                         ) {
-                            grabbing = true
-                            sent = false
-                            grabError = null
-                            steps.clear()
-                            scope.launch {
-                                val res = m.grabAudiobook(entry, category) { step -> recordStep(step) }
-                                grabbing = false
-                                res.onSuccess { msg ->
-                                    sent = true
-                                    m.notice = Notice(msg)
-                                }.onFailure { err ->
-                                    grabError = err.message ?: "Could not grab this audiobook."
-                                }
-                            }
+                            if (sent) confirmResend = true else m.startAudiobookGrab(entry, category)
                         }
                     }
 
-                    if (steps.isNotEmpty()) {
+                    if (grab.steps.isNotEmpty()) {
                         Column(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.high).padding(12.dp),
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.high).padding(12.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
                             Arrangement.spacedBy(8.dp),
                         ) {
-                            steps.forEach { st ->
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            grab.steps.forEach { st ->
+                                val statusLabel = when (st.state) {
+                                    GrabState.Running -> "In progress"
+                                    GrabState.Done -> "Completed"
+                                    GrabState.Missed -> "Not found"
+                                    GrabState.Failed -> "Failed"
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth().semantics(mergeDescendants = true) { stateDescription = statusLabel },
+                                    Arrangement.spacedBy(10.dp),
+                                    Alignment.CenterVertically,
+                                ) {
                                     when (st.state) {
                                         GrabState.Running -> CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp, color = p.orange)
                                         GrabState.Done -> Icon(Icons.check, null, Modifier.size(16.dp), p.goodInk)
@@ -647,10 +814,11 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit) {
                         }
                     }
 
-                    grabError?.let { err ->
+                    grab.problem?.let { err ->
                         Text(
                             err,
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.badBg).padding(12.dp),
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.badBg).padding(12.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
                             p.badText,
                             style = Type.small,
                         )
@@ -685,6 +853,17 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit) {
                     }
                 }
             }
+        }
+    }
+
+    if (confirmResend) {
+        Confirm(
+            "Send again to NZBduck?",
+            "This audiobook was already sent to NZBduck in this session. Send another copy to \"$category\"?",
+            "Send again",
+            close = { confirmResend = false },
+        ) {
+            m.startAudiobookGrab(entry, category)
         }
     }
 }
