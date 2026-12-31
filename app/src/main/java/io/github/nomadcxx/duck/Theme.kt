@@ -102,11 +102,15 @@ fun DuckTheme(choice: String = "system", content: @Composable () -> Unit) {
 object Icons {
     private fun icon(d: String) = ImageVector.Builder(defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
         .addPath(addPathNodes(d), stroke = SolidColor(Color.Black), strokeLineWidth = 2.1f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round).build()
+    val up = icon("M6 14l6-6 6 6")
+    val down = icon("M6 10l6 6 6-6")
     val grip = icon("M5 9h14M5 15h14")
     val next = icon("M10 6l6 6-6 6")
     val tune = icon("M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4")
     val copy = icon("M8 8h11v12H8zM5 16V4h11")
     val now = icon("M4 14l4-5 4 4 7-8M4 20h16")
+    val usenet = icon("M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19h14")
+    val torrents = icon("M6 5v7a6 6 0 0 0 12 0V5M6 9h3M15 9h3")
     val activity = icon("M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z")
     val services = icon("M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01")
     val plus = icon("M12 5v14M5 12h14")
@@ -133,4 +137,7 @@ object Icons {
     val book = icon("M5 4h12a2 2 0 0 1 2 2v14H7a2 2 0 0 1-2-2zM9 8h6")
     val audio = icon("M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z")
     val box = icon("M4 8l8-4 8 4v8l-8 4-8-4zM4 8l8 4 8-4M12 12v8")
+    val bell = icon("M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0")
+    val calendar = icon("M4 7h16v13H4zM8 4v4M16 4v4M4 11h16")
+    val archive = icon("M3 5h18v4H3zM5 9v10h14V9M10 13h4")
 }

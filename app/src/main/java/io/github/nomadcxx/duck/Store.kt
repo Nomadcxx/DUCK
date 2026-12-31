@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.core.content.edit
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -31,34 +32,60 @@ class Store(context: Context) {
         return Connection(field("home"), field("away"), key, field("user"), headers)
     }
 
-    fun save(kind: Kind, c: Connection) = prefs.edit().putString(name(kind, "home"), c.home).putString(name(kind, "away"), c.away)
-        .putString(name(kind, "user"), c.user).putString(name(kind, "key"), seal(c.key))
-        .putString(name(kind, "headers"), if (c.headers.isEmpty()) "" else seal(json.encodeToString(c.headers))).apply()
+    fun save(kind: Kind, c: Connection) = prefs.edit {
+        putString(name(kind, "home"), c.home)
+        putString(name(kind, "away"), c.away)
+        putString(name(kind, "user"), c.user)
+        putString(name(kind, "key"), seal(c.key))
+        putString(name(kind, "headers"), if (c.headers.isEmpty()) "" else seal(json.encodeToString(c.headers)))
+    }
 
-    fun clear(kind: Kind) = prefs.edit().apply { for (f in listOf("home", "away", "user", "key", "headers")) remove(name(kind, f)) }.apply()
+    fun clear(kind: Kind) = prefs.edit {
+        for (f in listOf("home", "away", "user", "key", "headers", "profile", "folder")) remove(name(kind, f))
+        remove("alert_seen_${kind.name}")
+        if (kind == Kind.NZBduck) remove("archived_history")
+    }
 
     /** The owner's TMDB key, or null. */
     var tmdb: String?
         get() = prefs.getString("tmdb", null)?.let { try { open(it) } catch (_: GeneralSecurityException) { null } }
-        set(v) = prefs.edit().putString("tmdb", v?.let { seal(it) }).apply()
+        set(v) = prefs.edit { putString("tmdb", v?.let { seal(it) }) }
 
     var theme: String
         get() = prefs.getString("theme", "system")!!
-        set(v) = prefs.edit().putString("theme", v).apply()
+        set(v) = prefs.edit { putString("theme", v) }
     var firstTab: String
         get() = prefs.getString("first_tab", "Home")!!
-        set(v) = prefs.edit().putString("first_tab", v).apply()
+        set(v) = prefs.edit { putString("first_tab", v) }
 
     /** Home rows the person switched off. */
     var hidden: Set<String>
         get() = prefs.getStringSet("hidden", emptySet())!!.toSet()
-        set(v) = prefs.edit().putStringSet("hidden", v).apply()
+        set(v) = prefs.edit { putStringSet("hidden", v) }
+    var layout: LayoutPrefs
+        get() = runCatching { json.decodeFromString<LayoutPrefs>(prefs.getString("layout", null) ?: "{}") }.getOrDefault(LayoutPrefs())
+        set(v) = prefs.edit { putString("layout", json.encodeToString(v)) }
+    var widgets: WidgetPrefs
+        get() = runCatching { json.decodeFromString<WidgetPrefs>(prefs.getString("widgets", null) ?: "{}") }.getOrDefault(WidgetPrefs())
+        set(v) = prefs.edit { putString("widgets", json.encodeToString(v)) }
+    var notify: NotifyPrefs
+        get() = runCatching { json.decodeFromString<NotifyPrefs>(prefs.getString("notify", null) ?: "{}") }.getOrDefault(NotifyPrefs())
+        set(v) = prefs.edit { putString("notify", json.encodeToString(v)) }
+    var archivedHistory: Set<String>
+        get() = prefs.getStringSet("archived_history", emptySet())!!.toSet()
+        set(v) = prefs.edit { putStringSet("archived_history", v) }
     var lock: Boolean
         get() = prefs.getBoolean("lock", false)
-        set(v) = prefs.edit().putBoolean("lock", v).apply()
+        set(v) = prefs.edit { putBoolean("lock", v) }
+
+    fun alertSeen(kind: Kind): AlertMemory =
+        runCatching { json.decodeFromString<AlertMemory>(prefs.getString("alert_seen_${kind.name}", null) ?: "{}") }.getOrDefault(AlertMemory())
+    fun saveAlertSeen(kind: Kind, memory: AlertMemory) = prefs.edit { putString("alert_seen_${kind.name}", json.encodeToString(memory)) }
+    fun clearAlertSeen(kind: Kind) = prefs.edit { remove("alert_seen_${kind.name}") }
+    fun clearAllAlertSeen() = prefs.edit { Kind.entries.forEach { remove("alert_seen_${it.name}") } }
 
     fun remembered(kind: Kind): Pair<Int, String> = prefs.getInt("${kind.name}_profile", 0) to prefs.getString("${kind.name}_folder", "")!!
-    fun remember(kind: Kind, profile: Int, folder: String) = prefs.edit().putInt("${kind.name}_profile", profile).putString("${kind.name}_folder", folder).apply()
+    fun remember(kind: Kind, profile: Int, folder: String) = prefs.edit { putInt("${kind.name}_profile", profile).putString("${kind.name}_folder", folder) }
 
     private fun secret(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

@@ -11,12 +11,12 @@ Obsidian and Daylight themes, orange for actions, the duck, rounded tonal surfac
 - Row controls move into a sheet. Hold a row for the sheet; tap it for the item page, which has the same controls behind a menu, so nothing depends on discovering the hold.
 - Gold is only for "needs you". It is never a progress colour.
 - Things that need you sit above everything else, with the fix as a button.
-- Usenet and torrents share one list.
+- Usenet (NZBduck) and Torrents (qBittorrent) each have their own first-class tab.
 - Monospace only for release names and logs.
 - Add sits in the header, not floating over the figures.
 
 ## Rules
-- Five tabs: Home, Now, Library, Activity, Services. No side drawer.
+- Five tabs: Home, Usenet, Torrents, Library, Services. No side drawer.
 - Touch targets at least 48dp. Text follows the phone's font size. Both themes meet AA contrast.
 - Lost connection: keep the last known list, say when it was read, disable actions that need the server.
 - Deleting asks first and says whether files go too. Pause and priority act at once and offer Undo.

@@ -5,6 +5,7 @@ import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.time.LocalDate
 
 class CoreTest {
     private fun name(s: String) = ReleaseName.parse(s).let { "${it.title}|${it.detail}|${it.quality}" }
@@ -73,6 +74,13 @@ class CoreTest {
             assertTrue("$e", e is Unreachable)
             assertEquals(2, s.requestCount)
         }
+        val busy = MockResponse.Builder().code(503).setHeader("Retry-After", "0").build()
+        server(ok("""{"status":"OK"}"""), busy, ok("{}")).use { s ->
+            val api = Api(Connection(s.url("/").toString(), "", "k"), Kind.Radarr)
+            val e = runCatching { api.change("POST", "movie", body("tmdbId" to 9)) }.exceptionOrNull()
+            assertEquals(2, s.requestCount)
+            assertTrue(e is Refused)
+        }
     }
 
     @Test fun passesOnWhatNzbduckSaid() = runBlocking {
@@ -135,18 +143,20 @@ class CoreTest {
     }
 
     @Test fun addingSendsTheWholeLookupBackWithTheChoices() = runBlocking {
-        server(ok("""{"status":"OK"}"""), ok("""[{"title":"A","tvdbId":9,"odd":true},{"title":"B","tvdbId":"not a number"}]"""), ok("{}")).use { s ->
+        server(ok("""{"status":"OK"}"""), ok("""[{"title":"A","tvdbId":9,"odd":true,"path":"/old"},{"title":"B","tvdbId":"not a number"}]"""), ok("""{"id":17,"tvdbId":9,"title":"A"}""")).use { s ->
             val api = Api(Connection(s.url("/").toString(), "", "k"), Kind.Sonarr)
-            api.addTitle(api.find("a b&c").single(), 4, "/tv", false)
+            val added = api.addTitle(api.find("a b&c").single(), 4, "/tv", false, Extras("firstSeason", "anime", false))
+            assertEquals(17L, added.id)
             s.takeRequest(); assertEquals("a b&c", s.takeRequest().url.queryParameter("term"))
             val sent = s.takeRequest().body!!.utf8()
-            for (part in listOf("\"odd\":true", "\"qualityProfileId\":4", "\"rootFolderPath\":\"/tv\"", "\"searchForMissingEpisodes\":false")) assertTrue(part, part in sent)
+            assertFalse("/old" in sent)
+            for (part in listOf("\"odd\":true", "\"qualityProfileId\":4", "\"rootFolderPath\":\"/tv\"", "\"monitor\":\"firstSeason\"", "\"seriesType\":\"anime\"", "\"seasonFolder\":false", "\"searchForMissingEpisodes\":false")) assertTrue(part, part in sent)
         }
     }
 
     @Test fun sortsShowsIntoNewAndPopular() {
         fun e(id: Long, weight: Int, began: String, type: String = "Scripted") = MazeEpisode(MazeShow(id, "S$id", type, premiered = began, weight = weight, summary = "<p>A &amp; B</p>", image = MazeImage("http://i/x"), externals = MazeIds(id)))
-        val today = java.time.LocalDate.of(2026, 12, 31)
+        val today = LocalDate.of(2026, 12, 31)
         val rows = shelves(listOf(e(1, 5, "2026-12-01"), e(2, 9, "2010-01-01"), e(2, 9, "2010-01-01"), e(3, 99, "2026-12-20", "News"), e(4, 7, "2026-12-20")), today)
         assertEquals(listOf(4L, 1L), rows[0].picks.map { it.tvdb }); assertEquals(listOf(2L), rows[1].picks.map { it.tvdb })
         assertEquals("A & B", rows[1].picks[0].overview); assertEquals("https://i/x", rows[1].picks[0].poster)
@@ -157,7 +167,7 @@ class CoreTest {
         assertEquals("Missing", movie.says(Kind.Radarr)); assertTrue(movie.wanting(Kind.Radarr)); assertEquals("Not out yet", movie.copy(isAvailable = false).says(Kind.Radarr))
         assertEquals("2 missing", Title(monitored = true, statistics = Statistics(3, 5)).says(Kind.Sonarr))
         assertEquals("Paused at 50%", Torrent("a", state = "stoppedDL", progress = .5).says()); assertEquals("Finished", Torrent("a", state = "pausedUP", progress = 1.0).says())
-        val d = java.time.LocalDate.of(2026, 12, 1)
+        val d = LocalDate.of(2026, 12, 1)
         assertEquals("Disc", Title(inCinemas = "2026-12-02T00:00:00Z", physicalRelease = "2026-12-05").outOn(d, d.plusDays(9))?.second)
     }
 
@@ -198,11 +208,35 @@ class CoreTest {
     }
 
     @Test fun addsWithTheLessCommonChoices() = runBlocking {
-        server(ok("""{"status":"OK"}"""), ok("""[{"title":"A","tmdbId":9}]"""), ok("{}")).use { s ->
+        server(ok("""{"status":"OK"}"""), ok("""[{"title":"B","tmdbId":11},{"title":"A","tmdbId":9}]"""), MockResponse(code = 201, body = """{"id":23,"tmdbId":9,"title":"A"}""")).use { s ->
             val api = Api(Connection(s.url("/").toString(), "", "k"), Kind.Radarr)
-            api.addTitle(api.find("a").single(), 1, "/m", true, Extras("none", available = "announced", tags = setOf(3)))
-            val sent = generateSequence { s.takeRequest() }.first { it.method == "POST" }.body!!.utf8()
+            val added = api.addTitle(api.findById(9)!!, 1, "/m", true, Extras("none", available = "announced", tags = setOf(3)))
+            assertEquals(23L, added.id)
+            s.takeRequest(); assertEquals("tmdb:9", s.takeRequest().url.queryParameter("term"))
+            val request = s.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/api/v3/movie", request.url.encodedPath)
+            val sent = request.body!!.utf8()
+            assertTrue("\"searchForMovie\":true" in sent)
+            assertTrue("\"tmdbId\":9" in sent)
             for (part in listOf("\"monitored\":false", "\"minimumAvailability\":\"announced\"", "\"tags\":[3]", "\"monitor\":\"none\"")) assertTrue(part, part in sent)
+        }
+    }
+
+    @Test fun onlyAddsANewExactMatchAndChecksTheReceipt() = runBlocking {
+        val results = ok("""[{"title":"A","tvdbId":7},{"id":2,"title":"A","tvdbId":7},{"title":"B","tvdbId":8},{"title":"C"}]""")
+        server(ok("""{"status":"OK"}"""), results, results, results, ok("""{"id":3,"tvdbId":7}""")).use { s ->
+            val api = Api(Connection(s.url("/").toString(), "", "k"), Kind.Sonarr)
+            assertNull(api.findById(0))
+            assertNull(api.findById(9))
+            val existing = api.findById(7)!!
+            assertEquals(2L, existing.title.id)
+            assertTrue(runCatching { api.addTitle(existing, 1, "/tv", false) }.exceptionOrNull() is Refused)
+            val new = api.findById(8)!!
+            assertTrue(runCatching { api.addTitle(new, 0, "/tv", true) }.exceptionOrNull() is Refused)
+            assertTrue(runCatching { api.addTitle(new, 1, "/tv", true) }.exceptionOrNull() is Unreachable)
+            assertEquals(5, s.requestCount)
+            s.takeRequest(); assertEquals("tvdb:9", s.takeRequest().url.queryParameter("term"))
         }
     }
 
@@ -221,6 +255,17 @@ class CoreTest {
         }
     }
 
+    @Test fun queueRemovalKeepsFilesUnlessRequested() = runBlocking {
+        server(ok("""{"status":"OK"}"""), ok("{}"), ok("{}")).use { s ->
+            val api = Api(Connection(s.url("/").toString(), "", "k"), Kind.Radarr)
+            api.dropFromQueue(5, removeFiles = false, blocklist = true)
+            api.dropFromQueue(6, removeFiles = true, blocklist = false)
+            s.takeRequest()
+            assertEquals("removeFromClient=false&blocklist=true", s.takeRequest().url.query)
+            assertEquals("removeFromClient=true&blocklist=false", s.takeRequest().url.query)
+        }
+    }
+
     @Test fun sortsAndReadsSpeeds() {
         assertEquals(12_582_912L, speedFrom("12")); assertEquals(1_572_864L, speedFrom("1,5")); assertNull(speedFrom("fast")); assertNull(speedFrom("-1")); assertEquals(0L, speedFrom("0"))
         val a = Title(1, "A", added = "2026-01-01", year = 2000, statistics = Statistics(sizeOnDisk = 5)); val b = Title(2, "B", added = "2026-02-01", year = 1990, nextAiring = "2027-01-01T00:00:00Z")
@@ -228,6 +273,9 @@ class CoreTest {
         assertEquals(listOf(2L, 1L), listOf(a, b).inOrder(TitleOrder.Next).map { it.id })
         val r = listOf(Release("x", 1, qualityWeight = 1, seeders = 9), Release("y", 1, qualityWeight = 5))
         assertEquals("y", r.inOrder(ReleaseOrder.Quality)[0].guid); assertEquals("x", r.inOrder(ReleaseOrder.Seeders)[0].guid)
+        val rejected = Release("z", 1, customFormatScore = 100, rejected = true, rejections = listOf("size"))
+        assertEquals("z", (r + rejected).inOrder(ReleaseOrder.Score).first().guid)
+        assertEquals("z", (listOf(rejected) + r).inOrder(ReleaseOrder.Rejections).last().guid)
         assertEquals("Downloading 25%", ArrQueueItem(1, status = "downloading", size = 100.0, sizeleft = 75.0).says(Kind.Sonarr))
     }
 
@@ -275,13 +323,33 @@ class CoreTest {
     }
 
     @Test fun backupsNeedTheirPassword() {
-        val b = Backup(mapOf(Kind.Sonarr to Connection("192.168.1.10:8989", "", "secret", headers = mapOf("A" to "b"))), "t", "dark", "Now", setOf("Space"))
+        val b = Backup(
+            mapOf(Kind.Sonarr to Connection("192.168.1.10:8989", "", "secret", headers = mapOf("A" to "b"))),
+            "t", "dark", "Usenet", setOf("Space"),
+            LayoutPrefs(rows = listOf("Coming up", "Status"), compact = true, month = true, tabs = listOf("Usenet", "Torrents", "Home"), swipe = false),
+            WidgetPrefs(upcomingKind = "shows", upcomingDays = 7, upcomingTitles = true, upcomingPosters = false, downloadDetails = true),
+            setOf("1:100"),
+        )
         val data = b.lock("correct horse")
         assertFalse("secret" in String(data, Charsets.ISO_8859_1))
         assertEquals(b, openBackup(data, "correct horse"))
         assertThrows(IllegalArgumentException::class.java) { openBackup(data, "wrong horse") }
         assertThrows(IllegalArgumentException::class.java) { openBackup(data.also { it[data.size - 1] = (it[data.size - 1] + 1).toByte() }, "correct horse") }
         assertThrows(IllegalArgumentException::class.java) { openBackup("<nzb".toByteArray(), "x") }
+        // Older backups without layout, widgets or archived decode with defaults and legacy tab names migrate cleanly.
+        val legacy = json.decodeFromString<Backup>("""{"theme":"dark","firstTab":"Now"}""")
+        assertEquals(LayoutPrefs(), legacy.layout)
+        assertEquals(WidgetPrefs(), legacy.widgets)
+        assertEquals("Usenet", normalizeTabName(legacy.firstTab))
+        assertEquals("Usenet", normalizeTabName("Activity"))
+        assertEquals("Torrents", normalizeTabName("Torrents"))
+        assertTrue(legacy.archived.isEmpty())
+    }
+
+    @Test fun orderedByNormalizesSavedOrder() {
+        val defaults = listOf("Status", "Banner", "Coming up", "Space")
+        assertEquals(listOf("Space", "Status", "Banner", "Coming up"), defaults.orderedBy(listOf("Space", "Removed", "Status", "Space")))
+        assertEquals(defaults, defaults.orderedBy(emptyList()))
     }
 
     @Test fun linksAreNamedWithoutTheirKeys() {
@@ -291,11 +359,176 @@ class CoreTest {
         assertEquals("A link", linkName("https://x.example/api?t=get&apikey=secret"))
     }
 
-    @Test fun widgetSaysNoTitles() {
+    @Test fun downloadWidgetShowsActiveRowsAndRedactsWhenLocked() {
         assertEquals("All done" to "Nothing in the queue", summary(Queue(), emptyList()))
-        assertEquals("Paused", summary(Queue(paused = true, items = listOf(QueueItem(1, "Sintel.2010", "waiting"))), emptyList()).first)
+        assertEquals("Paused", summary(Queue(paused = true, items = listOf(QueueItem(1, "tv", "Sintel.2010", "waiting"))), emptyList()).first)
         val (big, small) = summary(null, listOf(Torrent("a", "Sintel", "downloading", dlspeed = 2_000_000, left = 5_000_000), Torrent("b", "x", "stoppedDL")))
         assertTrue(big, big.endsWith("/s")); assertTrue(small, small.startsWith("1 item,")); assertFalse("Sintel" in small)
+
+        val q = Queue(speed = 1_500_000, items = listOf(QueueItem(1, "tv", "North.Cape.S01E01", "downloading", percentage = 42.0, etaSeconds = 90)))
+        val tor = listOf(Torrent("a", "Sunfield.2026", "error", progress = 0.5))
+        val rich = downloadWidgetState(q, tor, WidgetPrefs(), locked = false, connected = true, answered = true)
+        assertEquals(2, rich.rows.size)
+        assertEquals("North Cape", rich.rows[0].title)
+        assertEquals(42, rich.rows[0].percent)
+        assertEquals("duck://usenet", rich.rows[0].link)
+        assertEquals("Sunfield", rich.rows[1].title)
+        assertTrue(rich.rows[1].bad)
+        assertEquals("duck://torrents", rich.rows[1].link)
+        assertTrue(rich.canTogglePause)
+        assertTrue(rich.extra, "1 needs attention" in rich.extra)
+        assertTrue(rich.extra, "Usenet" in rich.extra)
+
+        val hidden = downloadWidgetState(q, tor, WidgetPrefs(), locked = true, connected = true, answered = true)
+        assertFalse(hidden.rows.any { "North Cape" in it.title || "Sunfield" in it.title })
+    }
+
+    @Test fun upcomingWidgetShowsRichItemsByDefaultAndRedactsWhenLocked() {
+        val today = LocalDate.of(2026, 12, 31)
+        val items = listOf(
+            Dated(today, Place.OfTitle(Kind.Sonarr, 4), "North Cape", "S01E03  Dawn", at = "9:00 PM"),
+            Dated(today.plusDays(1), Place.OfTitle(Kind.Radarr, 5), "Sunfield", "Digital", state = "On disk"),
+            Dated(today.plusDays(9), Place.OfTitle(Kind.Sonarr, 6), "Far Out", "S01E01  Later", at = "8:00 PM"),
+        )
+        // Default: shows real titles, posters, air times, status badges and 14-day lookahead.
+        val standard = upcomingSummary(items, today, WidgetPrefs(), locked = false, connected = true, answered = true)
+        assertEquals("Coming up", standard.headline)
+        assertEquals("3 · 14d", standard.countLabel)
+        assertTrue(standard.showPosters)
+        assertEquals("North Cape", standard.compactTitle)
+        assertEquals(3, standard.rows.size)
+        assertEquals("North Cape", standard.rows[0].title)
+        assertEquals("S01E03 · Dawn", standard.rows[0].subtitle)
+        assertEquals("Today · 9:00 PM", standard.rows[0].whenText)
+        assertEquals("Today", standard.rows[0].badge)
+        assertEquals("duck://sonarr/4", standard.rows[0].link)
+        assertEquals("Digital release", standard.rows[1].subtitle)
+        assertEquals("On disk", standard.rows[1].badge)
+        assertEquals("good", standard.rows[1].badgeTone)
+        assertEquals("duck://radarr/5", standard.rows[1].link)
+
+        // 7-day window excludes day +9.
+        val week = upcomingSummary(items, today, WidgetPrefs(upcomingDays = 7), locked = false, connected = true, answered = true)
+        assertEquals(2, week.rows.size)
+        assertEquals("2 · 7d", week.countLabel)
+
+        // Locked app forces titles and posters off.
+        val lockedState = upcomingSummary(items, today, WidgetPrefs(), locked = true, connected = true, answered = true)
+        assertEquals("Titles hidden while locked", lockedState.footer)
+        assertFalse(lockedState.showPosters)
+        assertFalse(lockedState.rows.any { "North Cape" in it.title || "Sunfield" in it.title })
+
+        // Explicit opt-out hides titles too.
+        val optedOut = upcomingSummary(items, today, WidgetPrefs(upcomingTitles = false), locked = false, connected = true, answered = true)
+        assertFalse(optedOut.showPosters)
+        assertFalse(optedOut.rows.any { "North Cape" in it.title })
+
+        // Kind filter works.
+        val moviesOnly = upcomingSummary(items, today, WidgetPrefs(upcomingKind = "movies"), locked = false, connected = true, answered = true)
+        assertEquals(1, moviesOnly.rows.size)
+        assertEquals("Sunfield", moviesOnly.rows.single().title)
+
+        // Offline shows clear recovery message.
+        val offline = upcomingSummary(items, today, WidgetPrefs(), locked = false, connected = true, answered = false)
+        assertEquals("No answer", offline.compactTitle)
+        assertTrue(offline.rows.isEmpty())
+    }
+
+    @Test fun alertsSeedDedupAndProtectLockScreen() {
+        val prefs = NotifyPrefs(enabled = true, minutes = 15, finished = true, failed = true, attention = true)
+        val h0 = HistoryItem(1, "tv", "North.Cape.S01E01", "completed", completedAt = 100)
+        val h0Claimed = h0.copy(state = "claimed")
+        val h1Failed = HistoryItem(2, "tv", "Summit.S01E02", "failed", completedAt = 200, reason = "missing articles")
+
+        // Baseline seed never fires notifications on historic items.
+        val (seeded, first) = diffAlerts(AlertMemory(), nzbAlerts(null, listOf(h0), prefs, locked = false))
+        assertTrue(seeded.seeded)
+        assertTrue(first.isEmpty())
+
+        // Claiming an already-completed item does not emit a duplicate finished alert.
+        val (afterClaim, second) = diffAlerts(seeded, nzbAlerts(null, listOf(h0Claimed), prefs, locked = false))
+        assertTrue(second.isEmpty())
+
+        // New failed item emits once and keeps lockscreen publicBody free of titles.
+        val (afterFail, third) = diffAlerts(afterClaim, nzbAlerts(null, listOf(h0Claimed, h1Failed), prefs, locked = false))
+        assertEquals(1, third.size)
+        assertEquals("duck://activity", third.single().link)
+        assertFalse("Summit" in third.single().publicBody)
+
+        // Repeat poll does not re-alert.
+        val (_, fourth) = diffAlerts(afterFail, nzbAlerts(null, listOf(h0Claimed, h1Failed), prefs, locked = false))
+        assertTrue(fourth.isEmpty())
+
+        // Locked app hides titles everywhere in notifications too.
+        val lockedAlerts = nzbAlerts(Queue(items = listOf(QueueItem(9, "tv", "Secret.Show.S01E01", "held", passwordUntil = 55))), listOf(h1Failed), prefs, locked = true) +
+            arrAlerts(Kind.Sonarr, listOf(ArrQueueItem(3, "Secret.Show.S01E01", downloadId = "d1", trackedDownloadStatus = "warning")), prefs, locked = true) +
+            torrentAlerts(listOf(Torrent("h1", "Secret.Film.2026", "error", progress = 0.5)), prefs, locked = true)
+        assertTrue(lockedAlerts.size == 4)
+        assertFalse(lockedAlerts.any { "Secret" in it.title || "Secret" in it.body || "Secret" in it.publicBody || "Summit" in it.title })
+
+        // Multiple alerts on the same channel collapse into one summary per channel.
+        val burst = summarizeAlerts(
+            nzbAlerts(null, listOf(h0, h0.copy(id = 3, name = "Other.2026", completedAt = 105), h1Failed), prefs, locked = false),
+        )
+        assertEquals(2, burst.size)
+        assertTrue(burst.any { it.channel == CHANNEL_DOWNLOADS && it.title == "2 downloads finished" })
+        assertTrue(burst.any { it.channel == CHANNEL_ATTENTION })
+    }
+
+    @Test fun deepLinksUseStrictWhitelist() {
+        assertEquals(DeepLink.OpenTab(Tab.Home), parseDeepLink("duck://home"))
+        assertEquals(DeepLink.OpenTab(Tab.Usenet), parseDeepLink("DUCK://NOW"))
+        assertEquals(DeepLink.OpenTab(Tab.Usenet, usenetSection = USENET_QUEUE), parseDeepLink("duck://usenet"))
+        assertEquals(DeepLink.OpenTab(Tab.Usenet, usenetSection = USENET_HISTORY), parseDeepLink("duck://activity"))
+        assertEquals(DeepLink.OpenTab(Tab.Torrents), parseDeepLink("duck://torrents"))
+        assertEquals(DeepLink.OpenTab(Tab.Library), parseDeepLink("duck://library"))
+        assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = COMING), parseDeepLink("duck://calendar"))
+        assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Sonarr.many), parseDeepLink("duck://shows"))
+        assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Radarr.many), parseDeepLink("duck://movies"))
+        assertEquals(DeepLink.OpenTab(Tab.Services), parseDeepLink("duck://services"))
+        assertEquals(DeepLink.OpenTitle(Kind.Sonarr, 4), parseDeepLink("duck://sonarr/4"))
+        assertEquals(DeepLink.OpenTitle(Kind.Radarr, 42), parseDeepLink("duck://radarr/42"))
+        assertEquals(DeepLink.OpenAdd(Kind.Sonarr), parseDeepLink("duck://add/show"))
+        assertEquals(DeepLink.OpenAdd(Kind.Radarr), parseDeepLink("duck://add/movie"))
+
+        val rejected = listOf(
+            null, "", "https://home", "duck:home", "duck://unknown", "duck://home/extra",
+            "duck://calendar?x=1", "duck://calendar#top", "duck://user@home", "duck://home:80",
+            "duck://sonarr", "duck://sonarr/0", "duck://sonarr/-1", "duck://sonarr/04",
+            "duck://sonarr/abc", "duck://sonarr/99999999999999999999", "duck://sonarr/4/delete",
+            "duck://sonarr/%34", "duck://radarr/4/", "duck://add/other", "duck://add",
+        )
+        rejected.forEach { assertNull("Should reject: $it", parseDeepLink(it)) }
+    }
+
+    @Test fun localHistoryArchivingFiltersWithoutDeleting() {
+        val a = HistoryItem(1, "tv", "North.Cape.S01E01", "completed", completedAt = 100)
+        val b = HistoryItem(2, "tv", "Summit.S01E01", "failed", completedAt = 200)
+        val c = HistoryItem(3, "movies", "Sunfield.2026", "completed", completedAt = 300)
+        val all = listOf(a, b, c)
+        val archived = setOf(b.archiveKey(), c.archiveKey())
+        assertEquals(listOf(a), filterHistory(all, archived, "All", ""))
+        assertTrue(filterHistory(all, archived, "Failed", "").isEmpty())
+        assertEquals(listOf(b, c), filterHistory(all, archived, "Archived", ""))
+        assertEquals(listOf(c), filterHistory(all, archived, "Archived", "sunfield"))
+        // A different completedAt does not match the archived marker.
+        assertEquals(listOf(b.copy(completedAt = 201)), filterHistory(listOf(b.copy(completedAt = 201)), archived, "Failed", ""))
+    }
+
+    @Test fun filtersAndSortsTorrentsByStatus() {
+        val dl = Torrent("1", "North.Cape", "downloading", "tv", "hd", 0.4, dlspeed = 500, size = 100)
+        val seed = Torrent("2", "Sunfield", "uploading", "movies", "4k", 1.0, upspeed = 900, size = 300, ratio = 2.5)
+        val paused = Torrent("3", "Archive", "stoppedDL", "tv", "", 0.2, size = 200)
+        val doneStopped = Torrent("4", "Classic", "stoppedUP", "movies", "", 1.0, size = 50, ratio = 1.0)
+        val err = Torrent("5", "Broken.Item", "error", "tv", "", 0.1, size = 10)
+        val all = listOf(dl, seed, paused, doneStopped, err)
+        assertEquals(listOf("1"), filterTorrents(all, "Downloading", "", "", "Newest").map { it.hash })
+        assertEquals(listOf("2"), filterTorrents(all, "Seeding", "", "", "Newest").map { it.hash })
+        assertEquals(listOf("2", "4"), filterTorrents(all, "Finished", "", "", "Newest").map { it.hash })
+        assertEquals(listOf("3", "4"), filterTorrents(all, "Paused", "", "", "Newest").map { it.hash })
+        assertEquals(listOf("5"), filterTorrents(all, "Broken", "", "", "Newest").map { it.hash })
+        assertEquals(listOf("2"), filterTorrents(all, "All", "4k", "sun", "Newest").map { it.hash })
+        assertEquals(listOf("2", "3", "1", "4", "5"), filterTorrents(all, "All", "", "", "Largest").map { it.hash })
     }
 
     @Test fun importsSendQualityBackUntouched() = runBlocking {

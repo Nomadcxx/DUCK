@@ -1,5 +1,11 @@
 package io.github.nomadcxx.duck
 
+import android.Manifest
+import android.content.ComponentName
+import android.content.Intent
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -17,15 +23,33 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.Instant
 
 @Composable
-fun Services(m: DuckModel, onEdit: (Kind) -> Unit, show: (Over) -> Unit) {
+fun Services(m: DuckModel, onEdit: (Kind) -> Unit, onTorrents: () -> Unit, show: (Over) -> Unit) {
     val p = LocalPalette.current
+    val context = LocalContext.current
+    var allowed by remember { mutableStateOf(notificationsAllowed(context)) }
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val obs = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_RESUME) {
+                allowed = notificationsAllowed(context)
+                syncAlertSchedule(context)
+            }
+        }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp, 8.dp), Arrangement.spacedBy(10.dp)) {
         Kind.entries.forEach { k ->
             val link = m.links[k]
@@ -49,7 +73,7 @@ fun Services(m: DuckModel, onEdit: (Kind) -> Unit, show: (Over) -> Unit) {
                 }
                 m.arr[k]?.health?.filter { it.type != "ok" }?.take(3)?.forEach { Text(it.message, color = p.text2, style = Type.small) }
                 if (link != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (k == Kind.QBittorrent) Pill("Torrents", Modifier.weight(1f)) { m.open(Place.Torrents) }
+                    if (k == Kind.QBittorrent) Pill("Torrents", Modifier.weight(1f), onClick = onTorrents)
                     if (k == Kind.Plex2Jellyfin) Pill("Open", Modifier.weight(1f)) { m.open(Place.Plex) }
                     Pill("Change", Modifier.weight(1f)) { onEdit(k) }
                     Pill("Disconnect") { show(Over.Forget(k)) }
@@ -59,10 +83,17 @@ fun Services(m: DuckModel, onEdit: (Kind) -> Unit, show: (Over) -> Unit) {
         TmdbCard(m)
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(12.dp, 4.dp, 12.dp, 18.dp)) {
             Picks("Theme", listOf("system" to "Like the phone", "dark" to "Dark", "light" to "Light"), m.theme) { m.useTheme(it) }
-            Picks("Open DUCK on", listOf("Home", "Now", "Library").map { it to it }, m.firstTab) { m.startOn(it) }
             Spacer(Modifier.height(10.dp))
-            SheetRow(Icons.home, "Rows on Home") { show(Over.HomeRows) }
-            WidgetRow(m)
+            SheetRow(Icons.home, "Customise Home") { show(Over.HomeRows) }
+            SheetRow(Icons.list, "Navigation", normalizeTabName(m.firstTab)) { show(Over.Navigation) }
+            SheetRow(Icons.now, "Widgets") { show(Over.Widgets) }
+            val notifyLabel = when {
+                !m.notify.enabled -> "Off"
+                !allowed -> "Off in Android"
+                m.notify.minutes == 60 -> "Hourly"
+                else -> "Every ${m.notify.minutes} min"
+            }
+            SheetRow(Icons.bell, "Notifications", notifyLabel) { show(Over.Notifications) }
             LockRow(m)
             BackupRows(m)
         }
@@ -79,17 +110,122 @@ fun unlock(context: android.content.Context, why: String, done: () -> Unit) {
 }
 
 @Composable
-private fun WidgetRow(m: DuckModel) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    SheetRow(Icons.now, "Add the widget to the home screen") {
+fun WidgetsSheet(m: DuckModel, close: () -> Unit) {
+    val p = LocalPalette.current
+    val context = LocalContext.current
+    fun pin(target: Class<*>) {
         val manager = android.appwidget.AppWidgetManager.getInstance(context)
-        if (!manager.requestPinAppWidget(android.content.ComponentName(context, Widget::class.java), null, null)) m.notice = Notice("Hold the home screen and choose Widgets to add it.")
+        if (!manager.requestPinAppWidget(ComponentName(context, target), null, null)) {
+            m.notice = Notice("Hold the home screen and choose Widgets to add it.")
+        }
+    }
+    Sheet(close) {
+        SheetTitle("Widgets")
+        Text("Add to home screen", Modifier.padding(start = 6.dp, bottom = 4.dp), p.text, style = Type.section)
+        SheetRow(Icons.now, "Downloads widget", "Speed, active items & pause") { pin(Widget::class.java) }
+        SheetRow(Icons.calendar, "Coming up widget", "Posters, episodes & air times") { pin(UpcomingWidget::class.java) }
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Text("Downloads widget", Modifier.padding(start = 6.dp, bottom = 4.dp), p.text, style = Type.section)
+        Tick("Show active queue items", m.widgets.downloadDetails) {
+            m.useWidgets(m.widgets.copy(downloadDetails = it))
+        }
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Picks("Coming up includes", listOf("all" to "Shows & movies", "shows" to "Shows", "movies" to "Movies"), m.widgets.upcomingKind) {
+            m.useWidgets(m.widgets.copy(upcomingKind = it))
+        }
+        Picks("Look ahead", listOf("7" to "7 days", "14" to "14 days", "30" to "30 days"), "${m.widgets.upcomingDays.coerceIn(7, 30)}") {
+            m.useWidgets(m.widgets.copy(upcomingDays = it.toInt()))
+        }
+        Spacer(Modifier.height(6.dp))
+        Tick("Show posters", m.widgets.upcomingPosters && m.widgets.upcomingTitles && !m.lock) { on ->
+            if (m.lock) m.notice = Notice("Turn off Lock DUCK in Services to show posters on widgets.")
+            else m.useWidgets(m.widgets.copy(upcomingPosters = on))
+        }
+        Tick("Show titles on home screen", m.widgets.upcomingTitles && !m.lock) { on ->
+            if (m.lock) m.notice = Notice("Turn off Lock DUCK in Services to show titles on widgets.")
+            else m.useWidgets(m.widgets.copy(upcomingTitles = on))
+        }
+        Text(
+            if (m.lock) "Titles and posters stay hidden while Lock DUCK is on." else "Tap any item in the Coming up widget to open it directly in DUCK.",
+            Modifier.padding(start = 6.dp, end = 6.dp, bottom = 8.dp),
+            p.text2,
+            style = Type.small,
+        )
+        SheetRow(Icons.retry, "Refresh widgets now") {
+            refreshWidgets(context)
+            m.notice = Notice("Refreshing widgets")
+        }
+    }
+}
+
+@Composable
+fun NotificationsSheet(m: DuckModel, close: () -> Unit) {
+    val p = LocalPalette.current
+    val context = LocalContext.current
+    var allowed by remember { mutableStateOf(notificationsAllowed(context)) }
+    var pendingMinutes by remember { mutableStateOf<Int?>(null) }
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val obs = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_RESUME) {
+                allowed = notificationsAllowed(context)
+                syncAlertSchedule(context)
+            }
+        }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        allowed = granted && notificationsAllowed(context)
+        val minutes = pendingMinutes
+        pendingMinutes = null
+        if (allowed && minutes != null) {
+            m.useNotify(m.notify.copy(enabled = true, minutes = minutes))
+        } else if (minutes != null) {
+            m.notice = Notice("Allow notifications for DUCK in Android settings first.")
+        }
+    }
+    fun openSettings() {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        runCatching { context.startActivity(intent) }.onFailure { m.notice = Notice("Could not open Android notification settings.") }
+    }
+    val selected = if (m.notify.enabled) "${m.notify.minutes}" else "0"
+    Sheet(close) {
+        SheetTitle("Notifications")
+        Picks("Check every", listOf("0" to "Off", "15" to "15 min", "30" to "30 min", "60" to "1 hour"), selected) { choice ->
+            val minutes = choice.toInt()
+            if (minutes == 0) {
+                m.useNotify(m.notify.copy(enabled = false))
+            } else if (notificationsAllowed(context)) {
+                allowed = true
+                m.useNotify(m.notify.copy(enabled = true, minutes = minutes))
+            } else {
+                pendingMinutes = minutes
+                ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (m.notify.enabled && !allowed) {
+            Text("Notifications are turned off in Android settings.", Modifier.padding(6.dp, 10.dp), p.badText, style = Type.small)
+            Pill("Open Android settings", Modifier.fillMaxWidth().padding(bottom = 8.dp), main = true) { openSettings() }
+        }
+        if (m.notify.enabled) {
+            Spacer(Modifier.height(8.dp))
+            Tick("Finished downloads", m.notify.finished) { m.useNotify(m.notify.copy(finished = it)) }
+            Tick("Failed or password-held downloads", m.notify.failed) { m.useNotify(m.notify.copy(failed = it)) }
+            Tick("Sonarr and Radarr import problems", m.notify.attention) { m.useNotify(m.notify.copy(attention = it)) }
+        }
+        Text(
+            "Checks run in the background at approximate intervals to save battery. Lock screen alerts never show titles. For instant alerts, you can still use ntfy in NZBduck.",
+            Modifier.padding(6.dp, 12.dp),
+            p.text2,
+            style = Type.small,
+        )
     }
 }
 
 @Composable
 private fun LockRow(m: DuckModel) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     // Both ways need proof, or anyone holding the phone could switch it off.
     SheetRow(Icons.lock, "Lock DUCK", if (m.lock) "On" else "Off") {
         if (!context.getSystemService(android.app.KeyguardManager::class.java).isDeviceSecure) if (m.lock) m.useLock(false) else m.notice = Notice("Set a screen lock on the phone first.")
@@ -103,8 +239,8 @@ private fun BackupRows(m: DuckModel) {
     var saving by remember { mutableStateOf<String?>(null) }
     var asking by remember { mutableStateOf(false) }
     var from by remember { mutableStateOf<android.net.Uri?>(null) }
-    val save = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/octet-stream")) { to -> val w = saving; saving = null; if (to != null) if (w != null) m.backup(to, w) else m.notice = Notice("DUCK was closed in between. Try again.") }
-    val pick = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { from = it }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { to -> val w = saving; saving = null; if (to != null) if (w != null) m.backup(to, w) else m.notice = Notice("DUCK was closed in between. Try again.") }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { from = it }
     SheetRow(Icons.box, "Save a backup") { asking = true }
     SheetRow(Icons.retry, "Restore a backup") { pick.launch(arrayOf("*/*")) }
     if (asking) Ask("Password for the backup", "At least 8 characters", "Choose where", "", secret = true, hidden = true, close = { asking = false }) {
@@ -116,7 +252,7 @@ private fun BackupRows(m: DuckModel) {
 @Composable
 private fun TmdbCard(m: DuckModel) {
     val p = LocalPalette.current
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var asking by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp), Arrangement.spacedBy(10.dp)) {
@@ -126,10 +262,10 @@ private fun TmdbCard(m: DuckModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Pill(if (m.tmdb != null) "Change key" else "Enter key", Modifier.weight(1f), main = m.tmdb == null) { asking = true }
             if (m.tmdb != null) Pill("Remove") { scope.launch { m.useTmdb(null) } }
-            else Pill("Get a key") { try { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://www.themoviedb.org/settings/api"))) } catch (_: android.content.ActivityNotFoundException) { m.notice = Notice("There is no browser to open it.") } }
+            else Pill("Get a key") { try { context.startActivity(Intent(Intent.ACTION_VIEW, "https://www.themoviedb.org/settings/api".toUri())) } catch (_: android.content.ActivityNotFoundException) { m.notice = Notice("There is no browser to open it.") } }
         }
     }
-    if (asking) Ask("TMDB key", "API key or read access token", "Save", "", secret = true, close = { asking = false }) { k -> scope.launch { m.notice = Notice(m.useTmdb(k) ?: "Home now uses TMDB") } }
+    if (asking) Ask("TMDB key", "API key or read access token", "Save", "", secret = true, hidden = true, close = { asking = false }) { k -> scope.launch { m.notice = Notice(m.useTmdb(k) ?: "Home now uses TMDB") } }
 }
 
 val Torrent.title get() = ReleaseName.parse(name).title
@@ -151,7 +287,7 @@ fun TorrentSheet(m: DuckModel, hash: String, close: () -> Unit, show: (Over) -> 
     Sheet(close) {
         val t = read.value ?: last
         if (t == null) { Waiting(read, "Reading the torrent"); return@Sheet }
-        val context = androidx.compose.ui.platform.LocalContext.current
+        val context = LocalContext.current
         SheetTitle(t.title)
         Text("${t.says()}. ${size(t.size)}, ${t.seeds} seeding, ratio ${"%.2f".format(t.ratio)}.", Modifier.padding(start = 6.dp, end = 6.dp, bottom = 8.dp), p.text2, style = Type.body)
         fun run(done: String?, block: suspend Api.() -> Unit) { close(); m.act(Kind.QBittorrent, done, block = block) }
@@ -233,35 +369,104 @@ fun DeleteTorrent(t: Torrent, close: () -> Unit, go: (Boolean) -> Unit) =
     AskWithTick("Delete ${t.title}?", "It leaves qBittorrent. The downloaded files stay unless you choose to delete them.", "Delete the files too", { if (it) "Delete with files" else "Delete" }, close, go)
 
 @Composable
-fun DropStuck(kind: Kind, i: ArrQueueItem, close: () -> Unit, go: (Boolean) -> Unit) =
-    AskWithTick("Remove ${ReleaseName.parse(i.title).title}?", "The download is deleted from the downloader too, with its files.", "Never pick this release again", { "Remove" }, close, go)
+fun DropStuck(kind: Kind, i: ArrQueueItem, close: () -> Unit, go: (Boolean, Boolean) -> Unit) {
+    var files by rememberSaveable { mutableStateOf(false) }
+    var block by rememberSaveable { mutableStateOf(false) }
+    Sheet(close) {
+        SheetTitle("Remove ${ReleaseName.parse(i.title).title}?")
+        Text("Remove this item from ${kind.label}’s queue.", style = Type.body)
+        if (i.downloadId.isNotEmpty()) Tick("Also delete the download and its files", files) { files = it }
+        Tick("Never pick this release again", block) { block = it }
+        Pill(if (files) "Remove and delete files" else "Remove from queue", Modifier.fillMaxWidth().padding(top = 12.dp), main = true) {
+            close()
+            go(files, block)
+        }
+    }
+}
 
+/** First-class Torrents workspace used in the Torrents tab and standalone TorrentsPage. */
 @Composable
-fun TorrentsPage(m: DuckModel, show: (Over) -> Unit) {
-    // The whole list can be long, so it is read less often than the moving ones on Now.
+fun TorrentsView(m: DuckModel, show: (Over) -> Unit, embedded: Boolean = false) {
+    val p = LocalPalette.current
     var tick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) { while (true) { delay(10_000); tick++ } }
+    LaunchedEffect(Unit) { while (true) { delay(5_000); tick++ } }
     val read = load(m.links[Kind.QBittorrent]?.connection, tick, m.changes) { m.api(Kind.QBittorrent)?.torrents() }
+    val transferRead = load(m.links[Kind.QBittorrent]?.connection, tick, m.changes) {
+        m.api(Kind.QBittorrent)?.let { it.get<Transfer>("transfer/info") to (it.text("transfer/speedLimitsMode").trim() == "1") }
+    }
     var last by remember { mutableStateOf<List<Torrent>?>(null) }
+    var lastTransfer by remember { mutableStateOf<Pair<Transfer, Boolean>?>(null) }
     LaunchedEffect(read.value) { read.value?.let { last = it } }
+    LaunchedEffect(transferRead.value) { transferRead.value?.let { lastTransfer = it } }
     var filter by rememberSaveable { mutableStateOf("All") }
-    PageTop(m, "Torrents", Kind.QBittorrent) { Square(Icons.plus, "Add a torrent", main = true) { m.incoming = Incoming(torrent = true) } }
     val all = read.value ?: last
     if (all == null) { Waiting(read, "Reading your torrents"); return }
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 6.dp), Arrangement.spacedBy(8.dp)) { listOf("All", "Downloading", "Finished", "Broken").forEach { f -> Chip(f, f == filter) { filter = f } } }
     var group by rememberSaveable { mutableStateOf("") }
     val groups = remember(all) { (all.map { it.category }.filter { it.isNotEmpty() }.distinct().sorted() + all.flatMap { it.tagged }.distinct().sorted()).distinct() }
-    if (groups.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 0.dp, 16.dp, 6.dp), Arrangement.spacedBy(8.dp)) { groups.forEach { g -> Toggle(g, g == group) { group = if (g == group) "" else g } } }
+    val activeGroup = if (group in groups) group else ""
     var words by rememberSaveable { mutableStateOf("") }
     var order by rememberSaveable { mutableStateOf("Newest") }
     var sorting by remember { mutableStateOf(false) }
-    // Holding a row starts picking several.
     var picked by remember { mutableStateOf(emptySet<String>()) }
     var dropping by remember { mutableStateOf(false) }
     androidx.activity.compose.BackHandler(picked.isNotEmpty()) { picked = emptySet() }
     val chosen = all.filter { it.hash in picked }
+    val keptTorrents = m.kept.filter { it.parcel.kind == Kind.QBittorrent }
+    val stuckTorrents = m.arr.toSortedMap().flatMap { (k, a) -> a.queue.filter { it.stuck && !it.downloadId.startsWith("SABnzbd_nzo_", ignoreCase = true) }.map { k to it } }
+    val dlSpeed = lastTransfer?.first?.downSpeed ?: all.sumOf { it.dlspeed }
+    val ulSpeed = lastTransfer?.first?.upSpeed ?: all.sumOf { it.upspeed }
+    val slowMode = lastTransfer?.second == true
+    val activeCount = all.count { !it.done && !it.stopped && !it.broken }
+    val seedingCount = all.count { it.seeding }
+    val running = all.filter { !it.stopped && !it.done && !it.broken }
+    val paused = all.filter { it.stopped && !it.done && !it.broken }
+
+    if (embedded) {
+        val (number, unit) = (if (dlSpeed == 0L) "0 MiB" else size(dlSpeed)).split(" ").let { (it[0].toDoubleOrNull()?.let { n -> if (n >= 10) "${n.toInt()}" else it[0] } ?: it[0]) to it[1] }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(number, color = p.text, style = Type.speed)
+                    Text("$unit/s", Modifier.padding(start = 4.dp, bottom = 5.dp), p.text2, style = Type.title)
+                }
+                Text(
+                    buildList {
+                        add("Up ${size(ulSpeed)}/s")
+                        if (activeCount > 0) add("$activeCount downloading")
+                        if (seedingCount > 0) add("$seedingCount seeding")
+                        if (activeCount == 0 && seedingCount == 0) add("${all.size} total")
+                    }.joinToString(" · "),
+                    color = p.text2,
+                    style = Type.small,
+                )
+            }
+            if (lastTransfer != null) {
+                Toggle(if (slowMode) "Alt on" else "Alt", slowMode) {
+                    m.act(Kind.QBittorrent, if (!slowMode) "Alternative limits on" else "Alternative limits off") {
+                        form("transfer/setSpeedLimitsMode", "mode" to if (!slowMode) "1" else "0")
+                    }
+                }
+            }
+            if (running.isNotEmpty()) {
+                Square(Icons.pause, "Pause downloading torrents") {
+                    m.act(Kind.QBittorrent, "Paused ${count(running.size)}") { torrents("stop", running) }
+                }
+            } else if (paused.isNotEmpty()) {
+                Square(Icons.play, "Resume paused torrents", main = true) {
+                    m.act(Kind.QBittorrent, "Resumed ${count(paused.size)}") { torrents("start", paused) }
+                }
+            }
+        }
+    }
+
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 6.dp), Arrangement.spacedBy(8.dp)) {
+        listOf("All", "Downloading", "Seeding", "Finished", "Paused", "Broken").forEach { f -> Chip(f, f == filter, slim = true) { filter = f } }
+    }
+    if (groups.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 0.dp, 16.dp, 6.dp), Arrangement.spacedBy(8.dp)) {
+        groups.forEach { g -> Toggle(g, g == activeGroup) { group = if (g == activeGroup) "" else g } }
+    }
     if (chosen.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(16.dp, 2.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-        Text("${chosen.size} picked", Modifier.weight(1f), LocalPalette.current.text, style = Type.title)
+        Text("${chosen.size} picked", Modifier.weight(1f), p.text, style = Type.title)
         Square(Icons.play, "Resume them") { picked = emptySet(); m.act(Kind.QBittorrent, "Resumed ${count(chosen.size)}") { torrents("start", chosen) } }
         Square(Icons.pause, "Pause them") { picked = emptySet(); m.act(Kind.QBittorrent, "Paused ${count(chosen.size)}") { torrents("stop", chosen) } }
         Square(Icons.bin, "Delete them") { dropping = true }
@@ -272,14 +477,31 @@ fun TorrentsPage(m: DuckModel, show: (Over) -> Unit) {
     }
     if (dropping) AskWithTick("Delete ${count(chosen.size)}?", "They leave qBittorrent. The downloaded files stay unless you choose to delete them.", "Delete the files too", { if (it) "Delete with files" else "Delete" }, { dropping = false }) { files -> picked = emptySet(); m.act(Kind.QBittorrent, "Deleted ${count(chosen.size)}") { torrents("delete", chosen, "deleteFiles" to "$files") } }
     if (sorting) Sheet({ sorting = false }) { SheetTitle("Sort by"); listOf("Newest", "Name", "Largest", "Progress", "Ratio", "Speed").forEach { o -> Choice(o, o == order) { order = o; sorting = false } } }
-    val shown = all.filter { t -> words.trim().split(' ').all { t.name.contains(it, true) } }.filter { (group !in groups || it.category == group || group in it.tagged) && when (filter) { "Downloading" -> !it.done; "Finished" -> it.done; "Broken" -> it.broken; else -> true } }.let { l -> when (order) {
-        "Name" -> l.sortedBy { it.name.lowercase() }; "Largest" -> l.sortedByDescending { it.size }; "Progress" -> l.sortedBy { it.progress }
-        "Ratio" -> l.sortedByDescending { it.ratio }; "Speed" -> l.sortedByDescending { it.dlspeed + it.upspeed }; else -> l
-    } }
+    val shown = filterTorrents(all, filter, activeGroup, words, order)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-        itemsIndexed(shown, { _, t -> t.hash }) { n, t -> GroupedRow(n, shown.size) { Box(Modifier.background(if (t.hash in picked) LocalPalette.current.tint else androidx.compose.ui.graphics.Color.Transparent)) { TorrentRow(m, t, { picked = picked + t.hash }) { if (picked.isEmpty()) show(Over.OfTorrent(t.hash)) else picked = if (t.hash in picked) picked - t.hash else picked + t.hash } } } }
-        if (shown.isEmpty()) item { Empty("No torrents here", "Tap + to add a magnet link or a torrent file.") }
+        if (embedded) {
+            itemsIndexed(keptTorrents, { _, k -> "tk" + k.id }) { _, k -> Attention(Icons.retry, k.parcel.title, k.why.ifEmpty { "Kept on the phone until qBittorrent answers." }, "Open", quiet = true) { show(Over.OfKept(k.id)) } }
+            itemsIndexed(all.filter { it.broken }, { _, t -> "tb" + t.hash }) { _, t -> Attention(Icons.warn, "${t.title} stopped", t.says() + " in qBittorrent.", "Open", quiet = true) { show(Over.OfTorrent(t.hash)) } }
+            itemsIndexed(stuckTorrents, { _, s -> "ts${s.first}${s.second.id}" }) { _, (k, s) -> Attention(Icons.warn, "${ReleaseName.parse(s.title).title} is stuck", "${k.label} could not import it.", "See why") { show(Over.Stuck(k, s)) } }
+        }
+        itemsIndexed(shown, { _, t -> t.hash }) { n, t ->
+            GroupedRow(n, shown.size) {
+                Box(Modifier.background(if (t.hash in picked) p.tint else androidx.compose.ui.graphics.Color.Transparent)) {
+                    TorrentRow(m, t, { picked = picked + t.hash }) {
+                        if (picked.isEmpty()) show(Over.OfTorrent(t.hash))
+                        else picked = if (t.hash in picked) picked - t.hash else picked + t.hash
+                    }
+                }
+            }
+        }
+        if (shown.isEmpty()) item { Empty("No torrents here", if (all.isEmpty()) "Tap + to add a magnet link or a torrent file." else "Change the filter to see the rest.") }
     }
+}
+
+@Composable
+fun TorrentsPage(m: DuckModel, show: (Over) -> Unit) {
+    PageTop(m, "Torrents", Kind.QBittorrent) { Square(Icons.plus, "Add a torrent", main = true) { m.incoming = Incoming(torrent = true) } }
+    TorrentsView(m, show, embedded = false)
 }
 
 @Composable

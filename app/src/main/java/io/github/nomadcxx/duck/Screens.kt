@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -21,6 +23,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,18 +36,30 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class Tab(val label: String) { Home("Home"), Now("Now"), Library("Library"), Activity("Activity"), Services("Services") }
+const val USENET_QUEUE = "Queue"
+const val USENET_HISTORY = "History"
+
+enum class Tab(val label: String) { Home("Home"), Usenet("Usenet"), Torrents("Torrents"), Library("Library"), Services("Services") }
+
+/** Migrates saved tab names from older builds/backups cleanly into the 5-tab bar. */
+fun normalizeTabName(name: String): String = when (name) {
+    "Now", "Activity" -> Tab.Usenet.name
+    else -> name
+}
 
 /** What is open on top of a screen. */
 sealed interface Over {
     data class Controls(val id: Long) : Over
+    data class HistoryControls(val item: HistoryItem) : Over
     data class Priority(val item: QueueItem) : Over
     data class Category(val item: QueueItem) : Over
     data class Rename(val item: QueueItem) : Over
@@ -52,11 +68,15 @@ sealed interface Over {
     data class Discard(val item: QueueItem) : Over
     data class Remove(val item: HistoryItem) : Over
     data object PauseFor : Over
+    data object PauseCustom : Over
     data object Downloads : Over
     data class RenameTorrent(val t: Torrent) : Over
     data class TorrentLimit(val t: Torrent) : Over
     data class OfKept(val id: String) : Over
     data object HomeRows : Over
+    data object Navigation : Over
+    data object Widgets : Over
+    data object Notifications : Over
     data class ClearFailed(val list: List<HistoryItem>) : Over
     data class Forget(val kind: Kind) : Over
     data class OfTorrent(val hash: String) : Over
@@ -73,10 +93,89 @@ private fun every(kind: Kind) = when (kind) { Kind.NZBduck -> 2000L; Kind.QBitto
 fun DuckApp(m: DuckModel) {
     val p = LocalPalette.current
     var editing by rememberSaveable { mutableStateOf<Kind?>(null) }
-    var tab by rememberSaveable { mutableStateOf(if (m.links.isEmpty()) Tab.Services else Tab.entries.find { it.name == m.firstTab } ?: Tab.Home) }
+    var over by remember { mutableStateOf<Over?>(null) }
+    var homeKind by rememberSaveable { mutableStateOf<Kind?>(null) }
+    var libraryTab by rememberSaveable { mutableStateOf("") }
+    var usenetSection by rememberSaveable { mutableStateOf(USENET_QUEUE) }
+    val order = remember(m.layout.tabs) {
+        Tab.entries.map { it.name }.orderedBy(m.layout.tabs.map(::normalizeTabName)).map(Tab::valueOf)
+    }
+    var last by rememberSaveable {
+        mutableStateOf(if (m.links.isEmpty()) Tab.Services else Tab.entries.find { it.name == normalizeTabName(m.firstTab) } ?: Tab.Home)
+    }
+    val pager = key(order) { rememberPagerState(initialPage = order.indexOf(last)) { order.size } }
+    val tab = order[pager.currentPage]
+    SideEffect { last = tab }
+    var targetTab by rememberSaveable { mutableStateOf<Tab?>(null) }
+    fun go(to: Tab) {
+        last = to
+        targetTab = to
+    }
+    val showTabs = editing == null && m.stack.isEmpty()
+    LaunchedEffect(targetTab, showTabs, order) {
+        val dest = targetTab ?: return@LaunchedEffect
+        if (!showTabs) return@LaunchedEffect
+        targetTab = null
+        val index = order.indexOf(dest)
+        if (index >= 0 && pager.currentPage != index) pager.scrollToPage(index)
+    }
     val network = homeNetwork { m.homeAllowed() }
     // Ask once per start, and only when a home address is saved.
     LaunchedEffect(Unit) { if (m.links.values.any { it.connection.home.isNotBlank() }) network() }
+    // Consume validated duck:// links once unlocked, clearing transient overlays and old pages first.
+    LaunchedEffect(m.pendingLink) {
+        val pending = m.pendingLink ?: return@LaunchedEffect
+        m.pendingLink = null
+        editing = null
+        over = null
+        m.select(null)
+        m.clearStack()
+        when (val dest = pending.destination) {
+            is DeepLink.OpenTab -> {
+                if (dest.tab == Tab.Usenet && !m.has(Kind.NZBduck)) {
+                    if (dest.usenetSection.isEmpty() && m.has(Kind.QBittorrent)) go(Tab.Torrents)
+                    else {
+                        go(Tab.Services)
+                        m.notice = Notice("Connect NZBduck in Services first.")
+                    }
+                } else if (dest.tab == Tab.Torrents && !m.has(Kind.QBittorrent)) {
+                    go(Tab.Services)
+                    m.notice = Notice("Connect qBittorrent in Services first.")
+                } else if (dest.libraryTab == Kind.Sonarr.many && !m.has(Kind.Sonarr)) {
+                    go(Tab.Services)
+                    m.notice = Notice("Connect Sonarr in Services first.")
+                } else if (dest.libraryTab == Kind.Radarr.many && !m.has(Kind.Radarr)) {
+                    go(Tab.Services)
+                    m.notice = Notice("Connect Radarr in Services first.")
+                } else if (dest.libraryTab == COMING && !m.has(Kind.Sonarr) && !m.has(Kind.Radarr)) {
+                    go(Tab.Services)
+                    m.notice = Notice("Connect Sonarr or Radarr in Services first.")
+                } else {
+                    if (dest.usenetSection.isNotEmpty()) usenetSection = dest.usenetSection
+                    if (dest.libraryTab.isNotEmpty()) libraryTab = dest.libraryTab
+                    go(dest.tab)
+                }
+            }
+            is DeepLink.OpenTitle -> {
+                if (!m.has(dest.kind)) {
+                    go(Tab.Services)
+                    m.notice = Notice("Connect ${dest.kind.label} in Services first.")
+                } else {
+                    go(Tab.Library)
+                    m.open(Place.OfTitle(dest.kind, dest.id))
+                }
+            }
+            is DeepLink.OpenAdd -> {
+                if (!m.has(dest.kind)) {
+                    go(Tab.Services)
+                    m.notice = Notice("Connect ${dest.kind.label} in Services first.")
+                } else {
+                    go(Tab.Library)
+                    m.open(Place.Find(dest.kind))
+                }
+            }
+        }
+    }
     editing?.let { k ->
         BackHandler { editing = null }
         key(k) { Connect(m, k, network) { editing = null } }
@@ -86,7 +185,6 @@ fun DuckApp(m: DuckModel) {
     LaunchedEffect(owner) {
         owner.repeatOnLifecycle(Lifecycle.State.RESUMED) { Kind.entries.forEach { k -> launch { while (true) { m.poll(k); delay(every(k)) } } } }
     }
-    var over by remember { mutableStateOf<Over?>(null) }
     val snack = remember { SnackbarHostState() }
     LaunchedEffect(m.notice) {
         val n = m.notice ?: return@LaunchedEffect
@@ -96,17 +194,20 @@ fun DuckApp(m: DuckModel) {
     }
     val place = m.stack.lastOrNull()
     val tabs = rememberSaveableStateHolder()
-    BackHandler(place == null && tab != Tab.Home) { tab = Tab.Home }
+    val managers = listOf(Kind.Sonarr, Kind.Radarr).filter { m.has(it) }
+    val activeFailures = m.live.history.count { it.failed && !m.isArchived(it) }
+    val brokenTorrents = m.torrents.count { it.broken }
+    BackHandler(place == null && tab != Tab.Home) { go(Tab.Home) }
     BackHandler(place != null) { m.back() }
     // On its side, a phone has no height to spare for a bar.
-    val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 480
+    val wide = LocalWindowInfo.current.containerDpSize.height < 480.dp
     Scaffold(
         containerColor = p.bg,
         snackbarHost = { SnackbarHost(snack) },
-        bottomBar = { if (place == null && !wide) Tabs(tab, failures = m.live.history.count { it.failed }) { tab = it } },
+        bottomBar = { if (place == null && !wide) Tabs(order, tab, activeFailures, brokenTorrents, ::go) },
     ) { inner ->
         Row(Modifier.padding(inner).consumeWindowInsets(inner).imePadding().fillMaxSize()) {
-            if (place == null && wide) SideTabs(tab, failures = m.live.history.count { it.failed }) { tab = it }
+            if (place == null && wide) SideTabs(order, tab, activeFailures, brokenTorrents, ::go)
             Column(Modifier.weight(1f).fillMaxHeight()) {
             SpectrumLine(m.moving)
             when (place) {
@@ -116,7 +217,7 @@ fun DuckApp(m: DuckModel) {
                     Behind(at?.first.orEmpty(), at?.second, "back${place.kind}${place.id}") { TitlePage(m, place.kind, place.id) }
                 }
                 is Place.Releases -> key(place) { ReleasesPage(m, place.hunt) }
-                is Place.Find -> key(place) { FindPage(m, place.kind, place.words) }
+                is Place.Find -> key(place) { FindPage(m, place) }
                 is Place.Browse -> key(place) { BrowsePage(m, place) }
                 is Place.Person -> key(place) { PersonPage(m, place.id, place.name) }
                 is Place.Preview -> key(place) { Behind(place.pick.backdrop, null, place.pick.backdrop) { PreviewPage(m, place.pick) } }
@@ -127,20 +228,44 @@ fun DuckApp(m: DuckModel) {
                 Place.Torrents -> TorrentsPage(m) { over = it }
                 Place.Plex -> PlexPage(m)
                 null -> {
-                    Header(tab.label, m) {
-                        listOf(Kind.Sonarr, Kind.Radarr).firstOrNull { m.has(it) }?.let { k -> if (tab == Tab.Home) Square(Icons.search, "Find a show or movie", main = true) { m.open(Place.Find(k)) } }
-                        if (tab == Tab.Now && (m.has(Kind.NZBduck) || m.has(Kind.QBittorrent))) Square(Icons.tune, "Speed and limits", plain = true) { over = Over.Downloads }
-                        if (tab == Tab.Now && (m.has(Kind.NZBduck) || m.has(Kind.QBittorrent))) Square(Icons.plus, "Add a download", main = true) { m.incoming = Incoming() }
-                    }
-                    if (tab == Tab.Now) for (k in listOf(Kind.NZBduck, Kind.QBittorrent)) Offline(m, k) { editing = k }
-                    if (tab == Tab.Activity) Offline(m, Kind.NZBduck) { editing = Kind.NZBduck }
-                    tabs.SaveableStateProvider(tab) {
-                        when (tab) {
-                            Tab.Home -> Home(m, { tab = Tab.Now }) { tab = Tab.Services }
-                            Tab.Now -> Now(m) { over = it }
-                            Tab.Library -> Library(m, { editing = it }) { over = it }
-                            Tab.Activity -> Activity(m) { over = it }
-                            Tab.Services -> Services(m, onEdit = { editing = it }) { over = it }
+                    HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = m.layout.swipe, key = { order[it] }) { index ->
+                        val tab = order[index]
+                        Column(Modifier.fillMaxSize()) {
+                            Header(tab.label, m) {
+                                if (tab == Tab.Home) Square(Icons.tune, "Customise Home", plain = true, size = 36.dp) { over = Over.HomeRows }
+                                if (managers.isNotEmpty() && (tab == Tab.Home || tab == Tab.Library)) {
+                                    val selected = if (tab == Tab.Home) homeKind else managers.find { it.many == libraryTab }
+                                    val target = selected?.takeIf { it in managers } ?: managers.first()
+                                    Button(
+                                        { m.open(Place.Find(target)) },
+                                        Modifier.height(36.dp),
+                                        shape = RoundedCornerShape(18.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    ) {
+                                        Icon(Icons.plus, null, Modifier.size(16.dp))
+                                        Text("Add", Modifier.padding(start = 4.dp), style = Type.label.copy(fontSize = 13.sp, lineHeight = 16.sp))
+                                    }
+                                }
+                                if (tab == Tab.Usenet && m.has(Kind.NZBduck)) {
+                                    Square(Icons.tune, "Speed and limits", plain = true, size = 36.dp) { over = Over.Downloads }
+                                    Square(Icons.plus, "Add an NZB", main = true, size = 36.dp) { m.incoming = Incoming(torrent = false) }
+                                }
+                                if (tab == Tab.Torrents && m.has(Kind.QBittorrent)) {
+                                    Square(Icons.tune, "Speed and limits", plain = true, size = 36.dp) { over = Over.Downloads }
+                                    Square(Icons.plus, "Add a torrent", main = true, size = 36.dp) { m.incoming = Incoming(torrent = true) }
+                                }
+                            }
+                            if (tab == Tab.Usenet) Offline(m, Kind.NZBduck) { editing = Kind.NZBduck }
+                            if (tab == Tab.Torrents) Offline(m, Kind.QBittorrent) { editing = Kind.QBittorrent }
+                            tabs.SaveableStateProvider(tab) {
+                                when (tab) {
+                                    Tab.Home -> Home(m, homeKind, { homeKind = it }, { over = Over.HomeRows }, ::go)
+                                    Tab.Usenet -> UsenetTab(m, usenetSection, { usenetSection = it }, { editing = Kind.NZBduck }) { over = it }
+                                    Tab.Torrents -> TorrentsTab(m, { editing = Kind.QBittorrent }) { over = it }
+                                    Tab.Library -> Library(m, managers, libraryTab, { libraryTab = it }, { editing = it }) { over = it }
+                                    Tab.Services -> Services(m, onEdit = { editing = it }, onTorrents = { go(Tab.Torrents) }) { over = it }
+                                }
+                            }
                         }
                     }
                 }
@@ -149,47 +274,83 @@ fun DuckApp(m: DuckModel) {
         }
     }
     over?.let { Overlay(m, it, { next -> over = next }) }
+    m.adding?.let { key(it) { AddTitle(m, it) } }
     // Keyed, so the next one waiting gets a sheet of its own and not the one just closed.
     m.incoming?.let { key(it) { AddSheet(m, it) } }
 }
 
 @Composable
-private fun Tabs(on: Tab, failures: Int, pick: (Tab) -> Unit) {
+private fun Tabs(order: List<Tab>, on: Tab, failures: Int, brokenTorrents: Int, pick: (Tab) -> Unit) {
     val p = LocalPalette.current
-    val colors = NavigationBarItemDefaults.colors(selectedIconColor = p.onTint, selectedTextColor = p.text, indicatorColor = p.tint, unselectedIconColor = p.text2, unselectedTextColor = p.text2)
-    NavigationBar(containerColor = p.surface) { Tab.entries.forEach { t -> NavigationBarItem(t == on, { pick(t) }, { TabIcon(t, failures) }, label = { TabName(t) }, colors = colors) } }
+    Column(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding()) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
+        Row(
+            Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            order.forEach { t ->
+                val selected = t == on
+                Column(
+                    Modifier.weight(1f).fillMaxHeight().selectable(selected, role = Role.Tab) { pick(t) },
+                    Arrangement.Center,
+                    Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        Modifier.width(48.dp).height(26.dp).clip(RoundedCornerShape(13.dp))
+                            .background(if (selected) p.tint else Color.Transparent),
+                        Alignment.Center,
+                    ) {
+                        TabIcon(t, failures, brokenTorrents, tint = if (selected) p.onTint else p.text2)
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    TabName(t, color = if (selected) p.text else p.text2)
+                }
+            }
+        }
+    }
 }
 
 @Composable
-private fun SideTabs(on: Tab, failures: Int, pick: (Tab) -> Unit) {
+private fun SideTabs(order: List<Tab>, on: Tab, failures: Int, brokenTorrents: Int, pick: (Tab) -> Unit) {
     val p = LocalPalette.current
     val colors = NavigationRailItemDefaults.colors(selectedIconColor = p.onTint, selectedTextColor = p.text, indicatorColor = p.tint, unselectedIconColor = p.text2, unselectedTextColor = p.text2)
     // Scrolls, because five items do not fit the shortest screens.
-    Box(Modifier.fillMaxHeight().background(p.surface)) { NavigationRail(Modifier.verticalScroll(rememberScrollState()), containerColor = p.surface) { Tab.entries.forEach { t -> NavigationRailItem(t == on, { pick(t) }, { TabIcon(t, failures) }, label = { TabName(t) }, colors = colors) } } }
+    Box(Modifier.fillMaxHeight().background(p.surface)) { NavigationRail(Modifier.verticalScroll(rememberScrollState()), containerColor = p.surface) { order.forEach { t -> NavigationRailItem(t == on, { pick(t) }, { TabIcon(t, failures, brokenTorrents) }, label = { TabName(t) }, colors = colors) } } }
 }
 
 @Composable
-private fun TabIcon(t: Tab, failures: Int) = BadgedBox({ if (t == Tab.Activity && failures > 0) Badge(containerColor = LocalPalette.current.bad, contentColor = MaterialTheme.colorScheme.onError) { Text("$failures") } }) {
-    Icon(when (t) { Tab.Home -> Icons.home; Tab.Now -> Icons.now; Tab.Library -> Icons.film; Tab.Activity -> Icons.activity; Tab.Services -> Icons.services }, null)
+private fun TabIcon(t: Tab, failures: Int, brokenTorrents: Int, tint: Color = LocalContentColor.current) {
+    val count = when (t) {
+        Tab.Usenet -> failures
+        Tab.Torrents -> brokenTorrents
+        else -> 0
+    }
+    BadgedBox({ if (count > 0) Badge(containerColor = LocalPalette.current.bad, contentColor = MaterialTheme.colorScheme.onError) { Text("$count") } }) {
+        Icon(when (t) { Tab.Home -> Icons.home; Tab.Usenet -> Icons.usenet; Tab.Torrents -> Icons.torrents; Tab.Library -> Icons.film; Tab.Services -> Icons.services }, null, Modifier.size(20.dp), tint = tint)
+    }
 }
 
 /** Five names share the width of the screen, so they stop growing before they would be cut. */
 @Composable
-private fun TabName(t: Tab) {
-    val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
-    Text(t.label, style = Type.tab.copy(fontSize = Type.tab.fontSize * minOf(1f, 1.25f / scale)), maxLines = 1)
+private fun TabName(t: Tab, color: Color = Color.Unspecified) {
+    val scale = LocalDensity.current.fontScale
+    val limit = (LocalWindowInfo.current.containerDpSize.width.value / 345f).coerceIn(1f, 1.25f)
+    Text(t.label, color = color, style = Type.tab.copy(fontSize = 11.sp * minOf(1f, limit / scale), lineHeight = 14.sp), maxLines = 1)
 }
 
 @Composable
 private fun Header(title: String, m: DuckModel, action: @Composable () -> Unit) {
     val p = LocalPalette.current
     val route = m.links.toSortedMap().values.firstNotNullOfOrNull { it.route }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp).heightIn(min = 48.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
-        Image(painterResource(R.drawable.duck), null, Modifier.size(34.dp))
-        Text(title, Modifier.weight(1f).semantics { heading() }, p.text, style = Type.heading)
-        if (m.links.isNotEmpty()) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(if (route != null) p.library else p.text2))
-            Text(route?.name ?: if (m.links.values.all { it.problem != null }) "Offline" else "Looking", color = p.text2, style = Type.small)
+    val compact = LocalWindowInfo.current.containerDpSize.width < 360.dp * LocalDensity.current.fontScale
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).heightIn(min = 42.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+        Image(painterResource(R.drawable.duck), null, Modifier.size(28.dp))
+        Text(title, Modifier.weight(1f).semantics { heading() }, p.text, style = Type.heading.copy(fontSize = 20.sp, lineHeight = 25.sp))
+        if (!compact && m.links.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(if (route != null) p.library else p.text2))
+                Text(when (route) { Route.Home -> "Local"; Route.Away -> "Away"; null -> if (m.links.values.all { it.problem != null }) "Offline" else "Looking" }, color = p.text2, style = Type.small.copy(fontSize = 12.sp))
+            }
         }
         action()
     }
@@ -218,15 +379,41 @@ fun Empty(title: String, text: String) {
 }
 
 @Composable
-private fun Now(m: DuckModel, show: (Over) -> Unit) {
+private fun UsenetTab(m: DuckModel, section: String, choose: (String) -> Unit, connect: () -> Unit, show: (Over) -> Unit) {
+    if (!m.has(Kind.NZBduck)) {
+        Empty("NZBduck is not connected", "Connect NZBduck to watch your Usenet queue and history.")
+        Box(Modifier.fillMaxWidth(), Alignment.Center) { Pill("Connect NZBduck", main = true, onClick = connect) }
+        return
+    }
+    val failures = m.live.history.count { it.failed && !m.isArchived(it) }
+    val active = if (section == USENET_HISTORY) USENET_HISTORY else USENET_QUEUE
+    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp)) {
+        Chip(USENET_QUEUE, active == USENET_QUEUE, Modifier.weight(1f), tight = true, slim = true) { choose(USENET_QUEUE) }
+        Chip(if (failures > 0) "$USENET_HISTORY · $failures" else USENET_HISTORY, active == USENET_HISTORY, Modifier.weight(1f), tight = true, slim = true) { choose(USENET_HISTORY) }
+    }
+    if (active == USENET_HISTORY) UsenetActivity(m, show) else UsenetNow(m, show)
+}
+
+@Composable
+private fun TorrentsTab(m: DuckModel, connect: () -> Unit, show: (Over) -> Unit) {
+    if (!m.has(Kind.QBittorrent)) {
+        Empty("qBittorrent is not connected", "Connect qBittorrent to manage your torrents, categories and speed limits.")
+        Box(Modifier.fillMaxWidth(), Alignment.Center) { Pill("Connect qBittorrent", main = true, onClick = connect) }
+        return
+    }
+    TorrentsView(m, show, embedded = true)
+}
+
+@Composable
+private fun UsenetNow(m: DuckModel, show: (Over) -> Unit) {
     val p = LocalPalette.current
-    if (!m.has(Kind.NZBduck) && !m.has(Kind.QBittorrent)) { Empty("No downloader connected", "Open Services and connect NZBduck or qBittorrent."); return }
-    // Out of reach, NZBduck must not hide what the other services say.
-    val unknown = m.has(Kind.NZBduck) && m.live.queue == null
+    val unknown = m.live.queue == null
     val q = m.live.queue ?: Queue()
     val items = q.items.orEmpty()
-    val torrents = m.torrents.sortedBy { it.stopped || it.broken }
-    val stuck = m.arr.toSortedMap().flatMap { (k, a) -> a.queue.filter { it.stuck }.map { k to it } }
+    val keptNzb = m.kept.filter { it.parcel.kind == Kind.NZBduck }
+    val stuck = m.arr.toSortedMap().flatMap { (k, a) ->
+        a.queue.filter { it.stuck && (!m.has(Kind.QBittorrent) || it.downloadId.isEmpty() || it.downloadId.startsWith("SABnzbd_nzo_", ignoreCase = true)) }.map { k to it }
+    }
     val locked = items.filter { it.needsPassword }
     val moving = items.filter { it.moving }
     val next = items.filter { !it.moving && !it.needsPassword }
@@ -256,12 +443,11 @@ private fun Now(m: DuckModel, show: (Over) -> Unit) {
                 else Square(Icons.pause, "Pause the queue", onHold = { show(Over.PauseFor) }) { m.pauseAll() }
             }
         }
-        itemsIndexed(m.kept.toList(), { _, k -> "k" + k.id }) { _, k -> Attention(Icons.retry, k.parcel.title, k.why.ifEmpty { "Kept on the phone until ${k.parcel.kind.label} answers." }, "Open", quiet = true) { show(Over.OfKept(k.id)) } }
+        itemsIndexed(keptNzb, { _, k -> "k" + k.id }) { _, k -> Attention(Icons.retry, k.parcel.title, k.why.ifEmpty { "Kept on the phone until NZBduck answers." }, "Open", quiet = true) { show(Over.OfKept(k.id)) } }
         itemsIndexed(locked, { _, i -> i.id }) { _, i ->
             Attention(Icons.lock, "${i.title} needs a password", i.passwordUntil?.let { "Held until ${day(it).lowercase().takeIf { d -> d == "today" } ?: day(it)}, ${clock(it)}" } ?: "", "Unlock") { show(Over.Unlock(i)) }
         }
         itemsIndexed(m.live.warnings, { _, w -> "w" + w.key }) { _, w -> Attention(Icons.warn, w.title, w.message, "Dismiss", quiet = true) { m.dismiss(w) } }
-        itemsIndexed(torrents.filter { it.broken }, { _, t -> "b" + t.hash }) { _, t -> Attention(Icons.warn, "${t.title} stopped", t.says() + " in qBittorrent.", "Open", quiet = true) { show(Over.OfTorrent(t.hash)) } }
         itemsIndexed(stuck, { _, s -> "${s.first}${s.second.id}" }) { _, (k, s) -> Attention(Icons.warn, "${ReleaseName.parse(s.title).title} is stuck", "${k.label} could not import it.", "See why") { show(Over.Stuck(k, s)) } }
         if (m.tasks.isNotEmpty()) item("plex") { Attention(Icons.warn, "Plex2Jellyfin needs you", count(m.tasks.size) + " to look at", "Open", quiet = true) { m.open(Place.Plex) } }
         if (moving.isNotEmpty()) {
@@ -272,11 +458,7 @@ private fun Now(m: DuckModel, show: (Over) -> Unit) {
             item("next") { Section("Up next", count(next.size)) }
             itemsIndexed(next, { _, i -> i.id }) { n, i -> GroupedRow(n, next.size) { QueueRow(i, q, m, show) } }
         }
-        if (torrents.isNotEmpty()) {
-            item("torrents") { Section("Torrents", torrents.sumOf { it.dlspeed }.let { if (it > 0) "${size(it)}/s" else count(torrents.size) }) }
-            itemsIndexed(torrents, { _, t -> t.hash }) { n, t -> GroupedRow(n, torrents.size) { TorrentRow(m, t) { show(Over.OfTorrent(t.hash)) } } }
-        }
-        if (!unknown && items.isEmpty() && torrents.isEmpty() && m.kept.isEmpty()) item("empty") { Empty("Nothing is downloading", "Tap + to add an NZB or a torrent, or share one to DUCK from another app.") }
+        if (!unknown && items.isEmpty() && keptNzb.isEmpty()) item("empty") { Empty("Usenet queue is empty", "Tap + to add an NZB, or share one to DUCK from another app.") }
     }
 }
 
@@ -307,42 +489,65 @@ fun Attention(icon: androidx.compose.ui.graphics.vector.ImageVector, title: Stri
 }
 
 @Composable
-private fun Activity(m: DuckModel, show: (Over) -> Unit) {
+private fun UsenetActivity(m: DuckModel, show: (Over) -> Unit) {
     val p = LocalPalette.current
-    if (!m.has(Kind.NZBduck)) { Empty("NZBduck is not connected", "Open Services and connect it to see what finished."); return }
     var filter by rememberSaveable { mutableStateOf("All") }
     val all = m.live.history
-    val kinds = all.map { it.category }.distinct().sorted()
-    val failures = all.count { it.failed }
-    val chosen = if (filter == "All" || filter == "Failed" || filter in kinds) filter else "All"
+    val active = all.filter { !m.isArchived(it) }
+    val archivedCount = all.size - active.size
+    val kinds = active.map { it.category }.distinct().sorted()
+    val failures = active.count { it.failed }
+    val chosen = if (filter in setOf("All", "Failed", "Archived") || filter in kinds) filter else "All"
     var words by rememberSaveable { mutableStateOf("") }
-    val shown = all.filter { it.name.replace('.', ' ').contains(words.trim(), true) || it.name.contains(words.trim(), true) }.filter { chosen == "All" || chosen == "Failed" && it.failed || it.category == chosen }
+    val shown = filterHistory(all, m.archived, chosen, words)
     val failed = shown.filter { it.failed }
     val days = shown.filter { !it.failed }.groupBy { day(it.completedAt) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item("filters") {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) {
-                (listOf("All", "Failed") + kinds).forEach { f -> Chip(if (f == "Failed" && failures > 0) "Failed $failures" else f.replaceFirstChar { it.uppercase() }, f == chosen) { filter = f } }
+                (listOf("All", "Failed", "Archived") + kinds).forEach { f ->
+                    val label = when {
+                        f == "Failed" && failures > 0 -> "Failed $failures"
+                        f == "Archived" && archivedCount > 0 -> "Archived $archivedCount"
+                        else -> f.replaceFirstChar { it.uppercase() }
+                    }
+                    Chip(label, f == chosen, slim = true) { filter = f }
+                }
             }
         }
-        if (all.isNotEmpty()) item("find") { OutlinedTextField(words, { words = it }, Modifier.padding(16.dp, 2.dp, 16.dp, 8.dp).fillMaxWidth(), placeholder = { Text("Find in activity") }, singleLine = true) }
-        if (failed.size > 1) item("clear") { Row(Modifier.padding(start = 20.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) { Text("Failed", Modifier.weight(1f), p.text, style = Type.section); TextButton({ show(Over.ClearFailed(failed)) }) { Text("Clear ${count(failed.size)}", color = p.orangeInk) } } }
+        if (all.isNotEmpty()) item("find") { OutlinedTextField(words, { words = it }, Modifier.padding(16.dp, 2.dp, 16.dp, 8.dp).fillMaxWidth(), placeholder = { Text("Find in Usenet history") }, singleLine = true) }
+        if (chosen != "Archived" && failed.size > 1) item("clear") { Row(Modifier.padding(start = 20.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) { Text("Failed", Modifier.weight(1f), p.text, style = Type.section); TextButton({ show(Over.ClearFailed(failed)) }) { Text("Clear ${count(failed.size)}", color = p.orangeInk) } } }
         itemsIndexed(failed, { _, i -> i.id }) { _, i ->
             Column(Modifier.padding(horizontal = 16.dp, vertical = 5.dp).clip(RoundedCornerShape(24.dp)).background(p.low)) {
-                ItemRow(i.name, i.category, i.track(), i.says(), "${day(i.completedAt)}, ${clock(i.completedAt)}", bad = true, art = { Cover(m, m.ownerOf(nzbDownload(i.id)), i.category) }) { m.open(Place.Job(i.id)) }
+                ItemRow(i.name, i.category, i.track(), i.says(), "${day(i.completedAt)}, ${clock(i.completedAt)}", bad = true, art = { Cover(m, m.ownerOf(nzbDownload(i.id)), i.category) }, onHold = { show(Over.HistoryControls(i)) }) { m.open(Place.Job(i.id)) }
                 if (i.reason.isNotEmpty()) Text(i.reason.replaceFirstChar { it.uppercase() }, Modifier.padding(horizontal = 16.dp), p.text2, style = Type.body, maxLines = 4)
                 Row(Modifier.padding(14.dp), Arrangement.spacedBy(8.dp)) {
-                    if (i.canRetry) Pill(if (i.wantsPassword) "Enter password" else "Try again", Modifier.weight(1f), main = true, enabled = !m.busy) { if (i.wantsPassword) show(Over.RetryLocked(i)) else m.retry(i) }
-                    Pill("Remove", if (i.canRetry) Modifier else Modifier.weight(1f)) { show(Over.Remove(i)) }
+                    if (chosen == "Archived") {
+                        Pill("Unarchive", Modifier.weight(1f), main = true) { m.archive(i, false) }
+                        Pill("Remove") { show(Over.Remove(i)) }
+                    } else {
+                        if (i.canRetry) Pill(if (i.wantsPassword) "Enter password" else "Try again", Modifier.weight(1f), main = true, enabled = !m.busy) { if (i.wantsPassword) show(Over.RetryLocked(i)) else m.retry(i) }
+                        Pill("Remove", if (i.canRetry) Modifier else Modifier.weight(1f)) { show(Over.Remove(i)) }
+                    }
                 }
             }
         }
         days.forEach { (d, list) ->
             item("day$d") { Section(d, count(list.size)) }
-            itemsIndexed(list, { _, i -> i.id }) { n, i -> GroupedRow(n, list.size) { ItemRow(i.name, i.category, i.track(), i.says(), clock(i.completedAt), art = { Cover(m, m.ownerOf(nzbDownload(i.id)), i.category) }) { m.open(Place.Job(i.id)) } } }
+            itemsIndexed(list, { _, i -> i.id }) { n, i ->
+                GroupedRow(n, list.size) {
+                    ItemRow(i.name, i.category, i.track(), i.says(), clock(i.completedAt), art = { Cover(m, m.ownerOf(nzbDownload(i.id)), i.category) }, onHold = { show(Over.HistoryControls(i)) }) { m.open(Place.Job(i.id)) }
+                }
+            }
         }
         if (all.size >= m.historySize) item("older") { Pill("Show older", Modifier.padding(16.dp, 12.dp).fillMaxWidth()) { m.moreHistory() } }
-        if (shown.isEmpty() && m.live.historyRead) item("empty") { Empty(if (chosen == "Failed") "No failures" else "Nothing finished yet", "Finished downloads show up here.") }
+        if (shown.isEmpty() && m.live.historyRead) item("empty") {
+            when (chosen) {
+                "Failed" -> Empty("No failures", "Failed downloads show up here.")
+                "Archived" -> Empty("No archived items", "Archive finished or failed items to keep History tidy without deleting them from NZBduck.")
+                else -> Empty("Nothing finished yet", "Finished downloads show up here.")
+            }
+        }
     }
 }
 
@@ -360,12 +565,12 @@ private fun ItemPage(m: DuckModel, page: Page, show: (Over) -> Unit) {
     val old = m.live.history.find { it.id == page.id }
     val name = item?.name ?: old?.name
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Square(Icons.back, "Back", plain = true) { m.back() }
+        Square(Icons.back, "Back", plain = true, size = 40.dp) { m.back() }
         Spacer(Modifier.weight(1f))
-        if (item != null) Square(Icons.more, "Controls", plain = true) { show(Over.Controls(item.id)) }
-        else if (old != null) Square(Icons.bin, "Remove", plain = true) { show(Over.Remove(old)) }
+        if (item != null) Square(Icons.more, "Controls", plain = true, size = 40.dp) { show(Over.Controls(item.id)) }
+        else if (old != null) Square(Icons.more, "Controls", plain = true, size = 40.dp) { show(Over.HistoryControls(old)) }
     }
-    if (name == null) { Empty("This item is gone", "It is no longer in the queue or in recent activity."); return }
+    if (name == null) { Empty("This item is gone", "It is no longer in the queue or in recent history."); return }
     val r = ReleaseName.parse(name)
     val owner = m.ownerOf(nzbDownload(page.id))
     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
@@ -382,6 +587,10 @@ private fun ItemPage(m: DuckModel, page: Page, show: (Over) -> Unit) {
         if (reason.isNotEmpty()) Text(reason.replaceFirstChar { it.uppercase() }, Modifier.padding(top = 4.dp), p.text2, style = Type.body)
         if (item?.needsPassword == true) Pill("Unlock", Modifier.padding(top = 14.dp), main = true) { show(Over.Unlock(item)) }
         if (item == null && old?.canRetry == true) Pill(if (old.wantsPassword) "Enter password" else "Try again", Modifier.padding(top = 14.dp), main = true, enabled = !m.busy) { if (old.wantsPassword) show(Over.RetryLocked(old)) else m.retry(old) }
+        if (item == null && old != null) {
+            val isArchived = m.isArchived(old)
+            Pill(if (isArchived) "Unarchive" else "Archive", Modifier.padding(top = 10.dp)) { m.archive(old, !isArchived) }
+        }
         if (owner != null) Pill(if (owner.kind == Kind.Sonarr) "Open the show" else "Open the movie", Modifier.padding(top = 14.dp)) { m.open(owner) }
         if (page.stages.isNotEmpty()) {
             Text("What happened", Modifier.padding(top = 26.dp, bottom = 12.dp), p.text, style = Type.section)
@@ -391,7 +600,7 @@ private fun ItemPage(m: DuckModel, page: Page, show: (Over) -> Unit) {
             Text("Files, ${page.files.count { it.status == "finished" }} of ${page.files.size} finished", Modifier.padding(top = 24.dp, bottom = 8.dp), p.text, style = Type.section)
             page.files.take(60).forEach { f ->
                 Row(Modifier.padding(vertical = 5.dp), Arrangement.spacedBy(12.dp)) {
-                    Text(f.name, Modifier.weight(1f), p.text2, style = Type.small.copy(fontFamily = Mono), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.MiddleEllipsis)
+                    Text(f.name, Modifier.weight(1f), p.text2, style = Type.small.copy(fontFamily = Mono), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                     Text(if (f.status == "finished") "Done" else if (f.bytes > 0) "${f.doneBytes * 100 / f.bytes}%" else "", color = p.text2, style = Type.small)
                 }
             }
@@ -433,6 +642,18 @@ fun Sheet(close: () -> Unit, content: @Composable ColumnScope.() -> Unit) = Moda
 fun SheetTitle(text: String) = Text(text, Modifier.padding(start = 6.dp, bottom = 10.dp), LocalPalette.current.text, style = Type.heading)
 
 @Composable
+private fun Arrange(names: List<String>, save: (List<String>) -> Unit, content: @Composable (String) -> Unit) {
+    names.forEachIndexed { index, name -> key(name) {
+        fun move(to: Int) = save(names.toMutableList().apply { add(to, removeAt(index)) })
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { content(name) }
+            IconButton({ move(index - 1) }, enabled = index > 0) { Icon(Icons.up, "Move $name up") }
+            IconButton({ move(index + 1) }, enabled = index < names.lastIndex) { Icon(Icons.down, "Move $name down") }
+        }
+    } }
+}
+
+@Composable
 private fun Overlay(m: DuckModel, over: Over, show: (Over?) -> Unit) {
     val close = { show(null) }
     when (over) {
@@ -459,6 +680,23 @@ private fun Overlay(m: DuckModel, over: Over, show: (Over?) -> Unit) {
                 SheetRow(Icons.bin, "Delete download", danger = true) { show(Over.Discard(i)) }
             }
         }
+        is Over.HistoryControls -> {
+            val i = over.item
+            val isArchived = m.isArchived(i)
+            Sheet(close) {
+                SheetTitle(i.title)
+                SheetRow(Icons.archive, if (isArchived) "Unarchive" else "Archive", if (isArchived) "Move back to History" else "Hide locally only") {
+                    close()
+                    m.archive(i, !isArchived)
+                }
+                if (i.failed && i.canRetry) {
+                    SheetRow(Icons.retry, if (i.wantsPassword) "Enter password" else "Try again") {
+                        if (i.wantsPassword) show(Over.RetryLocked(i)) else { close(); m.retry(i) }
+                    }
+                }
+                SheetRow(Icons.bin, "Remove from NZBduck", danger = true) { show(Over.Remove(i)) }
+            }
+        }
         is Over.Priority -> Sheet(close) {
             SheetTitle("Priority")
             listOf(1, 0, -1).forEach { v -> SheetRow(Icons.flag, priorityName(v), if (v == over.item.priority) "Now" else "") { close(); m.priority(over.item, v) } }
@@ -481,19 +719,44 @@ private fun Overlay(m: DuckModel, over: Over, show: (Over?) -> Unit) {
             }
         }
         Over.HomeRows -> Sheet(close) {
-            SheetTitle("Rows on Home")
-            (listOf("Status", "Banner", "Coming up", "Just added") + m.home.shelves.map { it.name } + "Space" + m.hidden.sorted()).distinct().forEach { r -> Tick(r, r !in m.hidden) { m.showRow(r, it) } }
+            SheetTitle("Customise Home")
+            Tick("Smaller posters", m.layout.compact) { m.arrange(m.layout.copy(compact = it)) }
+            Text("Choose and reorder rows. Empty rows stay hidden.", Modifier.padding(vertical = 10.dp), style = Type.small)
+            Arrange(m.homeRows(), { m.arrange(m.layout.copy(rows = it)) }) { name ->
+                Tick(name, name !in m.hidden) { m.showRow(name, it) }
+            }
+            SheetRow(Icons.retry, "Restore Home defaults") { m.resetHome() }
         }
+        Over.Navigation -> Sheet(close) {
+            SheetTitle("Navigation")
+            Tick("Swipe between tabs", m.layout.swipe) { m.arrange(m.layout.copy(swipe = it)) }
+            Text("Choose a starting tab and arrange the tab bar.", Modifier.padding(vertical = 10.dp), style = Type.small)
+            val currentStart = normalizeTabName(m.firstTab)
+            Arrange(Tab.entries.map { it.name }.orderedBy(m.layout.tabs.map(::normalizeTabName)), { m.arrange(m.layout.copy(tabs = it)) }) { name ->
+                Choice(name, currentStart == name) { m.startOn(name) }
+            }
+            SheetRow(Icons.retry, "Restore navigation defaults") {
+                m.startOn("Home")
+                m.arrange(m.layout.copy(tabs = emptyList(), swipe = true))
+            }
+        }
+        Over.Widgets -> WidgetsSheet(m, close)
+        Over.Notifications -> NotificationsSheet(m, close)
         is Over.RenameTorrent -> Ask("Rename", "Name", "Rename", over.t.name, close = close) { n -> m.act(Kind.QBittorrent, "Renamed") { form("torrents/rename", "hash" to over.t.hash, "name" to n.trim()) } }
-        is Over.ClearFailed -> Confirm("Clear ${count(over.list.size)}?", "Failed downloads leave Activity and can no longer be tried again from here.", "Clear", close) { m.clearFailed(over.list) }
+        is Over.ClearFailed -> Confirm("Clear ${count(over.list.size)}?", "Failed downloads leave History and can no longer be tried again from here.", "Clear", close) { m.clearFailed(over.list) }
         Over.PauseFor -> Sheet(close) {
             SheetTitle("Pause the queue for")
             listOf(15, 30, 60, 180, 480).forEach { n -> SheetRow(Icons.pause, duration(n * 60L).removeSuffix(" 0 min")) { close(); m.pauseAll(n) } }
+            SheetRow(Icons.pen, "Custom time…") { show(Over.PauseCustom) }
             SheetRow(Icons.pause, "Until I resume it") { close(); m.pauseAll() }
         }
+        Over.PauseCustom -> Ask("Pause the queue", "Minutes (1 to 1440)", "Pause", "45", secret = true, close = close) { raw ->
+            val mins = raw.trim().toIntOrNull()?.takeIf { it in 1..1440 }
+            if (mins != null) m.pauseAll(mins) else m.notice = Notice("Enter between 1 and 1440 minutes.")
+        }
         is Over.Rename -> Ask("Rename", "Name", "Rename", over.item.name, close = close) { m.rename(over.item, it) }
-        is Over.Unlock -> Ask("Password for ${over.item.title}", "Archive password", "Unlock", "", secret = true, close = close) { m.unlock(over.item, it) }
-        is Over.RetryLocked -> Ask("Password for ${over.item.title}", "Archive password", "Try again", "", secret = true, close = close) { m.retry(over.item, it) }
+        is Over.Unlock -> Ask("Password for ${over.item.title}", "Archive password", "Unlock", "", secret = true, hidden = true, close = close) { m.unlock(over.item, it) }
+        is Over.RetryLocked -> Ask("Password for ${over.item.title}", "Archive password", "Try again", "", secret = true, hidden = true, close = close) { m.retry(over.item, it) }
         is Over.Discard -> Confirm("Delete ${over.item.title}?", "It leaves the queue, and anything already downloaded for it is deleted from the server.", "Delete download", close) { m.discard(over.item) }
         is Over.Remove -> Remove(over.item, close) { m.remove(over.item, it) }
         is Over.Forget -> Confirm("Disconnect from ${over.kind.label}?", "DUCK forgets its addresses and ${if (over.kind.sessions) "login" else "API key"}. ${over.kind.label} itself is not changed.", "Disconnect", close) { m.forget(over.kind) }
@@ -509,7 +772,7 @@ private fun Overlay(m: DuckModel, over: Over, show: (Over?) -> Unit) {
             if (over.item.downloadId.isNotEmpty() && (over.item.stuck || over.item.trackedDownloadState.startsWith("import"))) SheetRow(Icons.check, "Import it by hand") { close(); m.open(Place.Import(over.kind, over.item)) }
             SheetRow(Icons.bin, "Remove it", danger = true) { show(Over.DropStuck(over.kind, over.item)) }
         }
-        is Over.DropStuck -> DropStuck(over.kind, over.item, close) { block -> m.act(over.kind, "Removed") { dropFromQueue(over.item.id, block) } }
+        is Over.DropStuck -> DropStuck(over.kind, over.item, close) { files, block -> m.act(over.kind, "Removed") { dropFromQueue(over.item.id, files, block) } }
     }
 }
 
@@ -528,7 +791,7 @@ private fun Remove(i: HistoryItem, close: () -> Unit, go: (Boolean) -> Unit) {
     AlertDialog(
         close, { TextButton({ close(); go(files) }) { Text(if (files) "Remove and delete files" else "Remove", color = p.badInk) } },
         dismissButton = { TextButton(close) { Text("Cancel", color = p.text) } },
-        title = { Text("Remove ${i.title} from Activity?") },
+        title = { Text("Remove ${i.title} from History?") },
         text = {
             Column {
                 Text(if (canDelete) "The downloaded files stay unless you choose to delete them." else if (i.failed) "It can no longer be tried again from here." else "The copy in your library stays.")
@@ -583,7 +846,7 @@ private fun AddSheet(m: DuckModel, what: Incoming) {
         Row(Modifier.padding(start = 6.dp, bottom = 12.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) { Mark(kind, 36.dp); Text("Add to ${kind.label}", Modifier.semantics { heading() }, p.text, style = Type.heading) }
         if (what.files.isNotEmpty()) {
             if (one == null) Text(if (torrent) "${what.files.size} torrents" else "${what.files.size} NZBs", Modifier.padding(horizontal = 6.dp), p.text, style = Type.title)
-            what.files.take(5).forEach { Text(it.name.substringBefore("{{"), Modifier.padding(horizontal = 6.dp), p.text2, style = Type.body, maxLines = if (one == null) 1 else 3, overflow = androidx.compose.ui.text.style.TextOverflow.MiddleEllipsis) }
+            what.files.take(5).forEach { Text(it.name.substringBefore("{{"), Modifier.padding(horizontal = 6.dp), p.text2, style = Type.body, maxLines = if (one == null) 1 else 3, overflow = TextOverflow.MiddleEllipsis) }
             if (what.files.size > 5) Text("and ${what.files.size - 5} more", Modifier.padding(horizontal = 6.dp), p.text2, style = Type.body)
         } else {
             OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), label = { Text(if (both) "Link to an NZB or torrent" else if (torrent) "Magnet or torrent link" else "Link to an NZB") }, singleLine = true, keyboardOptions = web)
@@ -615,7 +878,7 @@ private fun AddSheet(m: DuckModel, what: Incoming) {
 /** Asks for the home network when Android has not allowed it yet. Calls [allowed] once it has. */
 @Composable
 private fun homeNetwork(allowed: () -> Unit): () -> Unit {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val ask = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { if (it) allowed() }
     return {
         if (android.os.Build.VERSION.SDK_INT >= 37 && context.checkSelfPermission(LOCAL_NETWORK) != android.content.pm.PackageManager.PERMISSION_GRANTED) ask.launch(LOCAL_NETWORK)

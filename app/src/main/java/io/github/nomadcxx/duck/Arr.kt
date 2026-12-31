@@ -16,6 +16,10 @@ import kotlinx.serialization.json.putJsonObject
 import java.net.URLEncoder
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale
 
 /** A show from Sonarr or a movie from Radarr. Each fills in the fields it has. */
 @Serializable
@@ -147,7 +151,9 @@ data class ArrStatus(val appName: String = "", val version: String = "")
 data class Hunt(val kind: Kind, val label: String, val query: String)
 
 /** Something new found by name, with the whole reply because adding sends it back. */
-class Found(val title: Title, val raw: JsonObject)
+class Found(val kind: Kind, val title: Title, val raw: JsonObject)
+
+fun Title.externalId(kind: Kind) = if (kind == Kind.Sonarr) tvdbId else tmdbId
 
 val Kind.titles get() = if (this == Kind.Sonarr) "series" else "movie"
 
@@ -168,7 +174,15 @@ suspend fun Api.releases(h: Hunt): List<Release> = get("release?${h.query}", slo
 suspend fun Api.find(words: String): List<Found> =
     get<JsonArray>("${kind.titles}/lookup?term=${URLEncoder.encode(words, "UTF-8")}", slow = true).filterIsInstance<JsonObject>()
         // One odd entry should not lose the rest.
-        .mapNotNull { o -> try { Found(json.decodeFromJsonElement(o), o) } catch (_: SerializationException) { null } }
+        .mapNotNull { o -> try { Found(kind, json.decodeFromJsonElement(o), o) } catch (_: SerializationException) { null } }
+        .filter { it.title.title.isNotBlank() && it.title.externalId(kind) > 0 }
+        .groupBy { it.title.externalId(kind) }.values.map { matches -> matches.maxBy { it.title.id } }
+
+/** A manager can return several matches even for a lookup by id. */
+suspend fun Api.findById(id: Long): Found? {
+    if (id <= 0) return null
+    return find(if (kind == Kind.Sonarr) "tvdb:$id" else "tmdb:$id").find { it.title.externalId(kind) == id }
+}
 
 @Serializable
 data class Label(val id: Int, val label: String = "")
@@ -181,16 +195,30 @@ val Kind.monitoring get() = if (this == Kind.Sonarr) listOf("all" to "All episod
 val SERIES_TYPES = listOf("standard" to "Standard", "daily" to "Daily", "anime" to "Anime")
 val AVAILABLE = listOf("released" to "Released", "inCinemas" to "In cinemas", "announced" to "Announced")
 
-suspend fun Api.addTitle(f: Found, profile: Int, folder: String, search: Boolean, more: Extras = Extras(kind.monitoring.first().first)) = change("POST", kind.titles, JsonObject(f.raw + buildJsonObject {
-    put("qualityProfileId", profile)
-    put("rootFolderPath", folder)
-    put("monitored", more.monitor != "none")
-    if (kind == Kind.Sonarr) { put("seasonFolder", more.seasonFolder); put("seriesType", more.type) } else put("minimumAvailability", more.available)
-    putJsonArray("tags") { more.tags.forEach { add(JsonPrimitive(it)) } }
-    putJsonObject("addOptions") {
-        if (kind == Kind.Sonarr) { put("monitor", more.monitor); put("searchForMissingEpisodes", search) } else { put("monitor", more.monitor); put("searchForMovie", search) }
+suspend fun Api.addTitle(f: Found, profile: Int, folder: String, search: Boolean, more: Extras = Extras(kind.monitoring.first().first)): Title {
+    val id = f.title.externalId(kind)
+    if (kind != f.kind || id <= 0 || f.title.id != 0L) throw Refused(0, "Check this ${kind.one} in your library before adding it.")
+    if (profile <= 0 || folder.isBlank()) throw Refused(0, "Choose a quality profile and a root folder.")
+    val fields = buildJsonObject {
+        put("qualityProfileId", profile)
+        put("rootFolderPath", folder)
+        put("monitored", more.monitor != "none")
+        if (kind == Kind.Sonarr) {
+            put("seasonFolder", more.seasonFolder)
+            put("seriesType", more.type)
+        } else put("minimumAvailability", more.available)
+        putJsonArray("tags") { more.tags.forEach { add(JsonPrimitive(it)) } }
+        putJsonObject("addOptions") {
+            put("monitor", more.monitor)
+            put(if (kind == Kind.Sonarr) "searchForMissingEpisodes" else "searchForMovie", search)
+        }
     }
-}))
+    // A path from lookup would override the root folder the person picked.
+    val reply = change("POST", kind.titles, JsonObject(f.raw - "path" + fields))
+    val added = try { json.decodeFromString<Title>(reply) } catch (_: SerializationException) { null }
+    if (added != null && added.id > 0 && added.externalId(kind) == id) return added
+    throw Unreachable("${kind.label} did not confirm this ${kind.one}. Check your library before trying again.")
+}
 
 /** Uses the bulk editor because it changes only the fields it is given, never the folder. */
 suspend fun Api.monitor(id: Long, on: Boolean) = change("PUT", "${kind.titles}/editor", buildJsonObject {
@@ -223,7 +251,8 @@ suspend fun Api.rss() = command("RssSync") {}
 private suspend fun Api.command(name: String, more: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) = change("POST", "command", buildJsonObject { put("name", name); more() })
 
 suspend fun Api.grab(r: Release) = change("POST", "release", body("guid" to r.guid, "indexerId" to r.indexerId))
-suspend fun Api.dropFromQueue(id: Long, blocklist: Boolean) = change("DELETE", "queue/$id?removeFromClient=true&blocklist=$blocklist")
+suspend fun Api.dropFromQueue(id: Long, removeFiles: Boolean, blocklist: Boolean) =
+    change("DELETE", "queue/$id?removeFromClient=$removeFiles&blocklist=$blocklist")
 
 /** The day a movie comes out inside a range, and in what form. */
 fun Title.outOn(from: LocalDate, to: LocalDate): Pair<LocalDate, String>? =
@@ -243,13 +272,15 @@ fun Title.wanting(kind: Kind) = monitored && if (kind == Kind.Radarr) !hasFile &
 fun Title.whole(kind: Kind) = if (kind == Kind.Radarr) hasFile else statistics.episodeCount > 0 && statistics.missing == 0
 
 /** The best release first, as the service would choose: accepted, then score. */
-enum class ReleaseOrder(val label: String) { Best("Best"), Size("Size"), Age("Newest"), Seeders("Seeders"), Quality("Quality"), Indexer("Indexer") }
+enum class ReleaseOrder(val label: String) { Best("Best"), Size("Size"), Age("Newest"), Seeders("Seeders"), Quality("Quality"), Score("Custom score"), Rejections("Fewest rejections"), Indexer("Indexer") }
 fun List<Release>.inOrder(o: ReleaseOrder) = when (o) {
     ReleaseOrder.Best -> sortedWith(compareBy<Release> { it.rejected }.thenByDescending { it.customFormatScore })
     ReleaseOrder.Size -> sortedByDescending { it.size }
     ReleaseOrder.Age -> sortedBy { it.ageHours }
     ReleaseOrder.Seeders -> sortedByDescending { it.seeders ?: -1 }
     ReleaseOrder.Quality -> sortedWith(compareByDescending<Release> { it.qualityWeight }.thenByDescending { it.customFormatScore })
+    ReleaseOrder.Score -> sortedByDescending { it.customFormatScore }
+    ReleaseOrder.Rejections -> sortedWith(compareBy<Release> { it.rejected }.thenBy { it.rejections.size })
     ReleaseOrder.Indexer -> sortedBy { it.indexer.lowercase() }
 }
 
@@ -261,3 +292,19 @@ fun List<Title>.inOrder(o: TitleOrder) = when (o) {
     TitleOrder.Year -> sortedByDescending { it.year }
     TitleOrder.Next -> sortedBy { it.nextAiring.ifEmpty { "~" } }
 }
+
+
+/** Episodes and movies that come out between two days. */
+suspend fun coming(arrs: List<Api>, from: LocalDate, to: LocalDate, zone: ZoneId = ZoneId.systemDefault()): List<Dated> =
+    arrs.flatMap { api ->
+        // A day more on each side, because the managers count days in UTC.
+        val timeFmt = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(Locale.getDefault())
+        if (api.kind == Kind.Sonarr) api.comingEpisodes(from.minusDays(1), to.plusDays(2)).mapNotNull { e ->
+            val zoned = runCatching { Instant.parse(e.airDateUtc).atZone(zone) }.getOrNull() ?: return@mapNotNull null
+            val day = zoned.toLocalDate().takeIf { it in from..to } ?: return@mapNotNull null
+            Dated(day, Place.OfTitle(api.kind, e.seriesId), e.series?.title ?: "Unknown show", "${e.code}  ${e.title}", if (e.hasFile) "On disk" else if (e.aired) "Missing" else "", !e.hasFile && e.aired, zoned.format(timeFmt))
+        } else api.comingMovies(from.minusDays(1), to.plusDays(2)).mapNotNull { t ->
+            val (day, how) = t.outOn(from, to) ?: return@mapNotNull null
+            Dated(day, Place.OfTitle(api.kind, t.id), t.title, how, if (t.hasFile) "On disk" else "")
+        }
+    }.sortedBy { it.day }

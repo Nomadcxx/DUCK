@@ -11,7 +11,37 @@ import javax.crypto.spec.SecretKeySpec
 
 /** Everything DUCK keeps, for moving to another phone. */
 @Serializable
-data class Backup(val services: Map<Kind, Connection> = emptyMap(), val tmdb: String? = null, val theme: String = "system", val firstTab: String = "Home", val hidden: Set<String> = emptySet())
+data class Backup(
+    val services: Map<Kind, Connection> = emptyMap(),
+    val tmdb: String? = null,
+    val theme: String = "system",
+    val firstTab: String = "Home",
+    val hidden: Set<String> = emptySet(),
+    val layout: LayoutPrefs = LayoutPrefs(),
+    val widgets: WidgetPrefs = WidgetPrefs(),
+    val archived: Set<String> = emptySet(),
+)
+
+@Serializable
+data class LayoutPrefs(
+    val rows: List<String> = emptyList(),
+    val compact: Boolean = false,
+    val month: Boolean = false,
+    val tabs: List<String> = emptyList(),
+    val swipe: Boolean = true,
+)
+
+@Serializable
+data class WidgetPrefs(
+    val upcomingKind: String = "all",
+    val upcomingDays: Int = 14,
+    val upcomingTitles: Boolean = true,
+    val upcomingPosters: Boolean = true,
+    val downloadDetails: Boolean = true,
+)
+
+/** Missing or new sections keep their default order. Ignore stale and repeated names from backups. */
+fun List<String>.orderedBy(saved: List<String>) = (saved.filter { it in this } + this).distinct()
 
 private val MARK = "DUCK1".toByteArray()
 private const val ROUNDS = 600_000

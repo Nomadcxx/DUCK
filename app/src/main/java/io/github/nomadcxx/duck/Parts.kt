@@ -47,6 +47,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 /** Three steps: download, unpack, library. The words beside it always say the same thing. */
 @Composable
@@ -145,18 +146,20 @@ fun Section(title: String, detail: String = "") {
 fun Pill(text: String, modifier: Modifier = Modifier, main: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     val p = LocalPalette.current
     val colors = ButtonDefaults.buttonColors(if (main) p.orange else p.high, if (main) p.onOrange else p.text, p.high.copy(alpha = .45f), p.text2)
-    Button(onClick, modifier.heightIn(min = 48.dp), enabled, colors = colors, contentPadding = PaddingValues(20.dp, 12.dp)) { Text(text, style = Type.label, maxLines = 1) }
+    Button(onClick, modifier.heightIn(min = 48.dp), enabled, colors = colors, contentPadding = PaddingValues(20.dp, 12.dp)) { Text(text, style = Type.label, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Square(icon: ImageVector, label: String, main: Boolean = false, plain: Boolean = false, onHold: (() -> Unit)? = null, onClick: () -> Unit) {
+fun Square(icon: ImageVector, label: String, main: Boolean = false, plain: Boolean = false, size: Dp = 48.dp, onHold: (() -> Unit)? = null, onClick: () -> Unit) {
     val p = LocalPalette.current
+    val radius = if (size <= 40.dp) 12.dp else 16.dp
+    val iconSize = if (size <= 40.dp) 19.dp else 24.dp
     Box(
-        Modifier.size(48.dp).clip(RoundedCornerShape(16.dp)).background(if (main) p.orange else if (plain) Color.Transparent else p.high)
+        Modifier.size(size).clip(RoundedCornerShape(radius)).background(if (main) p.orange else if (plain) Color.Transparent else p.high)
             .combinedClickable(role = Role.Button, onClickLabel = label, onLongClickLabel = if (onHold != null) "More choices" else null, onLongClick = onHold, onClick = onClick),
         Alignment.Center,
-    ) { Icon(icon, label, tint = if (main) p.onOrange else p.text) }
+    ) { Icon(icon, label, Modifier.size(iconSize), tint = if (main) p.onOrange else p.text) }
 }
 
 @Composable
@@ -174,18 +177,27 @@ fun SheetRow(icon: ImageVector, label: String, value: String = "", danger: Boole
 
 /** One of a few choices side by side. */
 @Composable
-fun Chip(text: String, on: Boolean, modifier: Modifier = Modifier, tight: Boolean = false, pick: () -> Unit) {
+fun Chip(text: String, on: Boolean, modifier: Modifier = Modifier, tight: Boolean = false, slim: Boolean = false, pick: () -> Unit) {
     val p = LocalPalette.current
+    val minHeight = if (slim) 36.dp else 48.dp
+    val radius = if (slim) 11.dp else 14.dp
+    val hPad = when {
+        tight && slim -> 6.dp
+        tight -> 4.dp
+        slim -> 12.dp
+        else -> 16.dp
+    }
+    val textStyle = if (slim) Type.label.copy(fontSize = 13.sp, lineHeight = 17.sp) else Type.label
     Box(
-        modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp)).background(if (on) p.tint else p.high)
-            .selectable(on, role = Role.RadioButton, onClick = pick).padding(horizontal = if (tight) 4.dp else 16.dp),
+        modifier.heightIn(min = minHeight).clip(RoundedCornerShape(radius)).background(if (on) p.tint else p.high)
+            .selectable(on, role = Role.RadioButton, onClick = pick).padding(horizontal = hPad),
         Alignment.Center,
-    ) { Text(text, color = if (on) p.onTint else p.text2, style = Type.label, maxLines = 1) }
+    ) { Text(text, color = if (on) p.onTint else p.text2, style = textStyle, textAlign = androidx.compose.ui.text.style.TextAlign.Center, maxLines = 1) }
 }
 
 /** Something that can be on or off beside others, such as a tag. */
 @Composable
-fun Toggle(text: String, on: Boolean, change: () -> Unit) = FilterChip(on, change, { Text(text, style = Type.label) }, Modifier.heightIn(min = 40.dp), shape = MaterialTheme.shapes.small, leadingIcon = if (on) ({ Icon(Icons.check, null, Modifier.size(18.dp)) }) else null)
+fun Toggle(text: String, on: Boolean, change: () -> Unit) = FilterChip(on, change, { Text(text, style = Type.label) }, Modifier.heightIn(min = 48.dp), shape = MaterialTheme.shapes.small, leadingIcon = if (on) ({ Icon(Icons.check, null, Modifier.size(18.dp)) }) else null)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -217,10 +229,10 @@ fun Tick(text: String, on: Boolean, change: (Boolean) -> Unit) = Row(
 
 /** A page's top line: back, a title, and what can be done with it. */
 @Composable
-fun PageTop(m: DuckModel, title: String, of: Kind? = null, actions: @Composable RowScope.() -> Unit = {}) = Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-    Square(Icons.back, "Back", plain = true) { m.back() }
-    if (of != null) Mark(of, 32.dp)
-    Text(title, Modifier.weight(1f).padding(horizontal = 6.dp).semantics { heading() }, LocalPalette.current.text, style = Type.heading, maxLines = 1, overflow = TextOverflow.Ellipsis)
+fun PageTop(m: DuckModel, title: String, of: Kind? = null, actions: @Composable RowScope.() -> Unit = {}) = Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Square(Icons.back, "Back", plain = true, size = 40.dp) { m.back() }
+    if (of != null) Mark(of, 28.dp)
+    Text(title, Modifier.weight(1f).padding(horizontal = 6.dp).semantics { heading() }, LocalPalette.current.text, style = Type.heading.copy(fontSize = 20.sp, lineHeight = 25.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
     actions()
 }
 

@@ -3,7 +3,6 @@ package io.github.nomadcxx.duck
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.clickable
@@ -24,6 +23,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.style.TextAlign
@@ -44,7 +45,7 @@ import java.time.ZoneId
 
 @Serializable data class NzbStats(val providers: Used = Used())
 @Serializable data class Used(val day: Long = 0, val week: Long = 0, val month: Long = 0, val total: Long = 0)
-@Serializable data class Transfer(@SerialName("dl_rate_limit") val down: Long = 0, @SerialName("up_rate_limit") val up: Long = 0, @SerialName("dl_info_data") val downloaded: Long = 0, @SerialName("up_info_data") val uploaded: Long = 0)
+@Serializable data class Transfer(@SerialName("dl_rate_limit") val down: Long = 0, @SerialName("up_rate_limit") val up: Long = 0, @SerialName("dl_info_data") val downloaded: Long = 0, @SerialName("up_info_data") val uploaded: Long = 0, @SerialName("dl_info_speed") val downSpeed: Long = 0, @SerialName("up_info_speed") val upSpeed: Long = 0)
 
 private const val MB = 1L shl 20
 /** Reads "12.5" as MiB a second. Null when it is not a number. */
@@ -248,7 +249,19 @@ suspend fun Api.deleteTitle(id: Long, files: Boolean, never: Boolean) = change("
 suspend fun Api.deleteFile(id: Long) = change("DELETE", "${if (kind == Kind.Sonarr) "episodefile" else "moviefile"}/$id")
 
 @Serializable
-data class Event(val id: Long = 0, val sourceTitle: String = "", val date: String = "", val eventType: String = "", val quality: Quality = Quality(), val data: Map<String, String?> = emptyMap()) {
+data class Event(
+    val id: Long = 0,
+    val seriesId: Long = 0,
+    val movieId: Long = 0,
+    val sourceTitle: String = "",
+    val date: String = "",
+    val eventType: String = "",
+    val quality: Quality = Quality(),
+    val series: Title? = null,
+    val movie: Title? = null,
+    val episode: Episode? = null,
+    val data: Map<String, String?> = emptyMap(),
+) {
     val says get() = when (eventType) {
         "grabbed" -> "Sent to the downloader"
         "downloadFolderImported", "seriesFolderImported", "movieFolderImported" -> "Added to the library"
@@ -258,8 +271,58 @@ data class Event(val id: Long = 0, val sourceTitle: String = "", val date: Strin
         "episodeFileRenamed", "movieFileRenamed" -> "File renamed"
         else -> eventType
     }
+    val imported get() = eventType in setOf("downloadFolderImported", "seriesFolderImported", "movieFolderImported")
 }
 suspend fun Api.events(id: Long): List<Event> = get("history/" + if (kind == Kind.Sonarr) "series?seriesId=$id" else "movie?movieId=$id")
+suspend fun Api.recentHistory(size: Int = 60): List<Event> = get<Paged<Event>>("history?pageSize=$size&sortKey=date&sortDirection=descending&includeSeries=true&includeMovie=true").records
+
+@Composable
+fun LibraryHistory(m: DuckModel, kinds: List<Kind>) {
+    val p = LocalPalette.current
+    var kind by rememberSaveable { mutableStateOf(kinds.first()) }
+    var filter by rememberSaveable { mutableStateOf("All") }
+    val now = kind.takeIf { it in kinds } ?: kinds.first()
+    val read = load(now, m.changes) { m.api(now)?.recentHistory(60) }
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 0.dp, 16.dp, 6.dp), Arrangement.spacedBy(8.dp)) {
+        if (kinds.size > 1) kinds.forEach { k -> Toggle(k.many, k == now) { kind = k } }
+        listOf("All", "Grabbed", "Imported", "Failed").forEach { f -> Chip(f, f == filter) { filter = f } }
+    }
+    val all = held(read.value.takeIf { read.problem == null }?.let { now to it })?.takeIf { it.first == now }?.second
+    if (all == null) { Waiting(read, "Reading ${now.label} history"); return }
+    val shown = all.filter {
+        when (filter) {
+            "Grabbed" -> it.eventType == "grabbed"
+            "Imported" -> it.imported
+            "Failed" -> it.eventType == "downloadFailed"
+            else -> true
+        }
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+        if (shown.isNotEmpty()) item("sec") { Section("${now.label} history", count(shown.size)) }
+        itemsIndexed(shown, { _, x -> x.id }) { n, x ->
+            val targetId = if (now == Kind.Sonarr) x.seriesId else x.movieId
+            val place = targetId.takeIf { it > 0 }?.let { Place.OfTitle(now, it) }
+            val title = x.series?.title ?: x.movie?.title ?: ReleaseName.parse(x.sourceTitle).title
+            val sub = listOf(x.episode?.code.orEmpty(), x.says, x.quality.quality.name).filter { it.isNotEmpty() }.joinToString(" · ")
+            val whenText = runCatching { Instant.parse(x.date).epochSecond }.getOrNull()?.let { "${day(it)}, ${clock(it)}" }.orEmpty()
+            GroupedRow(n, shown.size) {
+                Row(
+                    Modifier.fillMaxWidth().let { mod -> if (place != null) mod.clickable(role = Role.Button) { m.open(place) } else mod }.padding(14.dp, 10.dp),
+                    Arrangement.spacedBy(12.dp),
+                    Alignment.CenterVertically,
+                ) {
+                    Cover(m, place, now.tile)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(title, color = p.text, style = Type.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(sub, color = if (x.eventType == "downloadFailed") p.badText else p.text2, style = Type.small, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (whenText.isNotEmpty()) Text(whenText, color = p.text2, style = Type.small)
+                    }
+                }
+            }
+        }
+        if (shown.isEmpty()) item { Empty("Nothing here", "No matching ${now.label} history events yet.") }
+    }
+}
 
 @Composable
 fun EventsSheet(m: DuckModel, kind: Kind, t: Title, close: () -> Unit) {
@@ -436,7 +499,7 @@ fun Month(m: DuckModel, kinds: List<Kind>) {
     var at by rememberSaveable { mutableStateOf(YearMonth.from(today).toString()) }
     val month = YearMonth.parse(at)
     var picked by rememberSaveable { mutableStateOf(today.toString()) }
-    val read = load(kinds, month) { m.coming(kinds.mapNotNull { m.api(it) }, month.atDay(1), month.atEndOfMonth()).groupBy { it.day } }
+    val read = load(kinds, month) { coming(kinds.mapNotNull { m.api(it) }, month.atDay(1), month.atEndOfMonth()).groupBy { it.day } }
     val days = read.value
     val first = java.time.temporal.WeekFields.of(locale).firstDayOfWeek
     fun move(n: Long) { val to = month.plusMonths(n); at = to.toString(); picked = (if (to == YearMonth.from(today)) today else to.atDay(1)).toString() }
@@ -445,6 +508,7 @@ fun Month(m: DuckModel, kinds: List<Kind>) {
             Column(Modifier.padding(horizontal = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("${month.month.getDisplayName(java.time.format.TextStyle.FULL, locale)} ${month.year}", Modifier.weight(1f).padding(start = 4.dp), p.text, style = Type.title)
+                    TextButton({ at = YearMonth.from(today).toString(); picked = today.toString() }) { Text("Today") }
                     Square(Icons.back, "Month before", plain = true) { move(-1) }
                     Square(Icons.next, "Month after", plain = true) { move(1) }
                 }
@@ -455,9 +519,17 @@ fun Month(m: DuckModel, kinds: List<Kind>) {
                         val number = week * 7 + d - lead + 1
                         if (number !in 1..month.lengthOfMonth()) Spacer(Modifier.weight(1f)) else {
                             val date = month.atDay(number); val list = days?.get(date).orEmpty(); val on = "$date" == picked
-                            Column(Modifier.weight(1f).height(50.dp).clip(RoundedCornerShape(14.dp)).background(if (on) p.tint else androidx.compose.ui.graphics.Color.Transparent).clickable(onClickLabel = "Show this day", role = Role.Button) { picked = "$date" }, Arrangement.Center, Alignment.CenterHorizontally) {
+                            val events = list.groupingBy { it.place.kind }.eachCount()
+                            val description = events.entries.joinToString { (k, n) -> "${k.many} $n" }
+                            Column(Modifier.weight(1f).heightIn(min = 54.dp).semantics {
+                                contentDescription = listOf(date.toString(), description).filter { it.isNotEmpty() }.joinToString(", ")
+                                selected = on
+                            }.clip(RoundedCornerShape(14.dp)).background(if (on) p.tint else androidx.compose.ui.graphics.Color.Transparent).clickable(onClickLabel = "Show this day", role = Role.Button) { picked = "$date" }, Arrangement.Center, Alignment.CenterHorizontally) {
                                 Text("$number", color = if (on) p.onTint else if (date == today) p.orangeInk else p.text, style = Type.title)
-                                Text(if (list.isEmpty()) "" else "${list.size}", color = if (on) p.onTint else p.text2, style = Type.tab)
+                                Row(Modifier.heightIn(min = 16.dp), Arrangement.spacedBy(3.dp), Alignment.CenterVertically) {
+                                    kinds.filter { it in events }.forEach { CalendarMark(it) }
+                                    if (list.isNotEmpty()) Text("${list.size}", color = if (on) p.onTint else p.text2, style = Type.tab)
+                                }
                             }
                         }
                     } }

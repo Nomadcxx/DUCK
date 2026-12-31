@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" fill="none">
+  <defs>
+    <clipPath id="duck-squircle-sb">
+      <rect x="8" y="8" width="112" height="112" rx="26"/>
+    </clipPath>
+    <clipPath id="duck-visor-sb">
+      <path d="M21 41.5 C21 37 24.5 34.5 30 34.5 H98 C103.5 34.5 107 37 107 41.5 V50.5 C107 56.5 102.5 60.5 96 60.5 H75 C70.5 60.5 67.5 54.8 64 54.8 C60.5 54.8 57.5 60.5 53 60.5 H32 C25.5 60.5 21 56.5 21 50.5 Z"/>
+    </clipPath>
+    <linearGradient id="duck-shadow-sb" x1="58" y1="74" x2="118" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D48E06" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#E6A80B" stop-opacity="0.52"/>
+    </linearGradient>
+    <linearGradient id="duck-spectrum-sb" x1="0" y1="0" x2="1280" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="33%" stop-color="#A78BFA"/>
+      <stop offset="67%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="#111318"/>
+  <rect width="1280" height="8" fill="url(#duck-spectrum-sb)"/>
+  <!-- Large Gold Flat Visor icon on left -->
+  <g transform="translate(112, 168) scale(2.38)">
+    <rect x="8" y="8" width="112" height="112" rx="26" fill="#FFD21F"/>
+    <g clip-path="url(#duck-squircle-sb)">
+      <polygon points="97,78 126,107 126,126 64,126 36,98" fill="url(#duck-shadow-sb)"/>
+    </g>
+    <rect x="8" y="8" width="112" height="112" rx="26" stroke="#14171C" stroke-width="6.5"/>
+    <path d="M21 41.5 C21 37 24.5 34.5 30 34.5 H98 C103.5 34.5 107 37 107 41.5 V50.5 C107 56.5 102.5 60.5 96 60.5 H75 C70.5 60.5 67.5 54.8 64 54.8 C60.5 54.8 57.5 60.5 53 60.5 H32 C25.5 60.5 21 56.5 21 50.5 Z" fill="#14171C"/>
+    <g clip-path="url(#duck-visor-sb)">
+      <polygon points="33,32 41,32 28,63 20,63" fill="#38BDF8"/>
+      <polygon points="41,32 48,32 35,63 28,63" fill="#A78BFA"/>
+      <polygon points="48,32 54,32 41,63 35,63" fill="#F97316"/>
+    </g>
+    <path d="M21 41.5 C21 37 24.5 34.5 30 34.5 H98 C103.5 34.5 107 37 107 41.5 V50.5 C107 56.5 102.5 60.5 96 60.5 H75 C70.5 60.5 67.5 54.8 64 54.8 C60.5 54.8 57.5 60.5 53 60.5 H32 C25.5 60.5 21 56.5 21 50.5 Z" stroke="#14171C" stroke-width="3.5" stroke-linejoin="round"/>
+    <path d="M44 95.5 C50 93.8 56.5 93.3 64 93.3 C71.5 93.3 78 93.8 84 95.5 C82 101.5 75.5 104.2 64 104.2 C52.5 104.2 46 101.5 44 95.5 Z" fill="#C2410C" stroke="#14171C" stroke-width="4.8" stroke-linejoin="round"/>
+    <path d="M30 85 C30 78.5 37.5 77 45 74.3 C51 72 56 65.8 64 65.8 C72 65.8 77 72 83 74.3 C90.5 77 98 78.5 98 85 C98 93.2 90.5 98 81 96.3 C75 94.5 69.8 93.3 64 93.3 C58.2 93.3 53 94.5 47 96.3 C37.5 98 30 93.2 30 85 Z" fill="#F97316" stroke="#14171C" stroke-width="5" stroke-linejoin="round"/>
+    <ellipse cx="57" cy="77" rx="2.1" ry="2.9" transform="rotate(14 57 77)" fill="#14171C"/>
+    <ellipse cx="71" cy="77" rx="2.1" ry="2.9" transform="rotate(-14 71 77)" fill="#14171C"/>
+  </g>
+  <!-- Wordmark + tagline -->
+  <text x="456" y="330" font-family="'Fira Sans', 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', sans-serif" font-size="146" font-weight="800" letter-spacing="-4" fill="#F5F7FA">DUCK</text>
+  <text x="462" y="394" font-family="'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="34" font-weight="500" fill="#9CA3AF">Android remote for your media server</text>
+  <!-- Service pills -->
+  <g transform="translate(462, 434)">
+    <rect x="0" y="0" width="136" height="40" rx="12" fill="#1A1F28" stroke="#2B3240" stroke-width="1.5"/>
+    <text x="68" y="26" text-anchor="middle" font-family="'Inter', sans-serif" font-size="18" font-weight="600" fill="#F97316">NZBduck</text>
+    <rect x="148" y="0" width="108" height="40" rx="12" fill="#1A1F28" stroke="#2B3240" stroke-width="1.5"/>
+    <text x="202" y="26" text-anchor="middle" font-family="'Inter', sans-serif" font-size="18" font-weight="600" fill="#38BDF8">Sonarr</text>
+    <rect x="268" y="0" width="108" height="40" rx="12" fill="#1A1F28" stroke="#2B3240" stroke-width="1.5"/>
+    <text x="322" y="26" text-anchor="middle" font-family="'Inter', sans-serif" font-size="18" font-weight="600" fill="#FFD21F">Radarr</text>
+    <rect x="388" y="0" width="152" height="40" rx="12" fill="#1A1F28" stroke="#2B3240" stroke-width="1.5"/>
+    <text x="464" y="26" text-anchor="middle" font-family="'Inter', sans-serif" font-size="18" font-weight="600" fill="#A78BFA">qBittorrent</text>
+    <rect x="552" y="0" width="160" height="40" rx="12" fill="#1A1F28" stroke="#2B3240" stroke-width="1.5"/>
+    <text x="632" y="26" text-anchor="middle" font-family="'Inter', sans-serif" font-size="18" font-weight="600" fill="#34D399">Plex2Jellyfin</text>
+  </g>
+</svg>

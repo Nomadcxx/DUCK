@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name" translatable="false">DUCK</string>
+    <string name="widget_loading">Looking</string>
+    <string name="widget_refresh">Refresh downloads</string>
+    <string name="widget_pause_toggle">Pause or resume downloads</string>
+    <string name="widget_downloads_title">DUCK downloads</string>
+    <string name="widget_upcoming_title">DUCK coming up</string>
+    <string name="widget_upcoming_header">Coming up</string>
+    <string name="widget_upcoming_loading">Checking calendar…</string>
+    <string name="widget_upcoming_refresh">Refresh upcoming</string>
+</resources>

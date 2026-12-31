@@ -20,12 +20,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.IOException
-import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
 
 /** Something waiting to be added: a link, or a file read from another app. */
 class Incoming(val link: String = "", val files: List<Taken> = emptyList(), val torrent: Boolean = link.startsWith("magnet:", true) || link.substringBefore('?').endsWith(".torrent", true))
+
+/** A validated deep link waiting to be opened once DUCK is unlocked. */
+class PendingLink(val destination: DeepLink)
 
 /** A file another app handed over. */
 class Taken(val name: String, val data: ByteArray)
@@ -41,7 +42,11 @@ sealed interface Place {
     data class Job(val id: Long) : Place
     data class OfTitle(val kind: Kind, val id: Long) : Place
     data class Releases(val hunt: Hunt) : Place
-    data class Find(val kind: Kind, val words: String = "") : Place
+    class Find(kind: Kind, words: String = "") : Place {
+        var kind by mutableStateOf(kind)
+        var words by mutableStateOf(words)
+        var asked by mutableStateOf(words)
+    }
     data class Browse(val name: String, val kind: Kind, val path: String) : Place
     data class Person(val id: Long, val name: String) : Place
     data class Preview(val pick: Pick) : Place
@@ -98,6 +103,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     var page by mutableStateOf<Page?>(null); private set
     var categories by mutableStateOf(emptyList<String>()); private set
     var incoming by mutableStateOf<Incoming?>(null)
+    var pendingLink by mutableStateOf<PendingLink?>(null)
     var notice by mutableStateOf<Notice?>(null)
     /** Goes up with every change made, so open pages read again. */
     var changes by mutableIntStateOf(0); private set
@@ -124,10 +130,27 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     var firstTab by mutableStateOf(store.firstTab); private set
     fun startOn(tab: String) { store.firstTab = tab; firstTab = tab }
 
+    /** Locally archived NZBduck history entries ("id:completedAt"). Never modifies the server. */
+    var archived by mutableStateOf(store.archivedHistory); private set
+    fun isArchived(item: HistoryItem) = item.archiveKey() in archived
+    fun archive(item: HistoryItem, on: Boolean) {
+        val key = item.archiveKey()
+        archived = if (on) archived + key else archived - key
+        store.archivedHistory = archived
+        notice = Notice(if (on) "Archived ${item.title}" else "Restored ${item.title} to Activity") {
+            archived = if (on) archived - key else archived + key
+            store.archivedHistory = archived
+        }
+    }
+
     /** How much of NZBduck's history to read. */
     var historySize by mutableIntStateOf(100); private set
     fun moreHistory() { historySize += 200; ticks[Kind.NZBduck] = 0; viewModelScope.launch { poll(Kind.NZBduck) } }
-    fun clearFailed(list: List<HistoryItem>) = act("Cleared ${count(list.size)}") { list.forEach { change("DELETE", "history/${it.id}") } }
+    fun clearFailed(list: List<HistoryItem>) {
+        val drop = list.map { it.archiveKey() }.toSet()
+        act("Cleared ${count(list.size)}") { list.forEach { change("DELETE", "history/${it.id}") } }
+        if (drop.any { it in archived }) { archived = archived - drop; store.archivedHistory = archived }
+    }
     /** Whether anything is coming in right now. */
     val moving get() = (live.queue?.speed ?: 0) > 0 || torrents.any { it.dlspeed > 0 }
     fun has(kind: Kind) = kind in links
@@ -149,6 +172,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
             apis[kind] = candidate
             links[kind] = Link(c, candidate.route, readAt = now())
             viewModelScope.launch { poll(kind) }
+            refreshWidgets(getApplication())
             return null
         } catch (e: AddressProblem) { return e.message
         } catch (e: Refused) { return e.message
@@ -159,11 +183,12 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     fun forget(kind: Kind) {
         store.clear(kind); apis -= kind; links -= kind; ticks -= kind; arr -= kind; library -= kind
         when (kind) {
-            Kind.NZBduck -> { live = Live(); page = null; categories = emptyList() }
+            Kind.NZBduck -> { live = Live(); page = null; categories = emptyList(); archived = emptySet() }
             Kind.QBittorrent -> torrents = emptyList()
             Kind.Plex2Jellyfin -> tasks = emptyList()
             else -> {}
         }
+        refreshWidgets(getApplication())
     }
 
     /** The phone just allowed the home network, so look there again. */
@@ -235,7 +260,8 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     suspend fun readLibrary(kind: Kind, again: Boolean = false): String? {
         val api = apis[kind] ?: return null
         if (!again && kind in library && now() - (libraryRead[kind] ?: 0) < 600) return null
-        return attempt { api.titles().let { if (apis[kind] === api) { library[kind] = it; libraryRead[kind] = now() } } }
+        val before = library[kind]
+        return attempt { api.titles().let { if (apis[kind] === api && library[kind] === before) { library[kind] = it; libraryRead[kind] = now() } } }
     }
 
     /** Puts a title that was just read into the library list. */
@@ -286,42 +312,53 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         return Dated(today, Place.OfTitle(k, seriesId + movieId), t.title, episode?.code ?: if (t.year > 0) "${t.year}" else "", at = date)
     }
 
-    /** Episodes and movies that come out between two days. */
-    suspend fun coming(arrs: List<Api>, from: LocalDate, to: LocalDate): List<Dated> {
-        val zone = ZoneId.systemDefault()
-        return arrs.flatMap { api ->
-            // A day more on each side, because the managers count days in UTC.
-            if (api.kind == Kind.Sonarr) api.comingEpisodes(from.minusDays(1), to.plusDays(2)).mapNotNull { e ->
-                val day = runCatching { Instant.parse(e.airDateUtc).atZone(zone).toLocalDate() }.getOrNull()?.takeIf { it in from..to } ?: return@mapNotNull null
-                Dated(day, Place.OfTitle(api.kind, e.seriesId), e.series?.title ?: "Unknown show", "${e.code}  ${e.title}", if (e.hasFile) "On disk" else if (e.aired) "Missing" else "", !e.hasFile && e.aired)
-            } else api.comingMovies(from.minusDays(1), to.plusDays(2)).mapNotNull { t ->
-                val (day, how) = t.outOn(from, to) ?: return@mapNotNull null
-                Dated(day, Place.OfTitle(api.kind, t.id), t.title, how, if (t.hasFile) "On disk" else "")
-            }
-        }.sortedBy { it.day }
-    }
-
     /** The library's own copy of a discovered title. */
     fun owned(x: Pick): Title? = library[x.kind]?.find { x.tvdb > 0 && it.tvdbId == x.tvdb || x.tmdb > 0 && it.tmdbId == x.tmdb }
 
-    /** Finds a discovered title in its manager, ready to add. */
-    fun lookUp(x: Pick, done: (Found?) -> Unit) {
-        val api = apis[x.kind] ?: return done(null)
+    var adding by mutableStateOf<Found?>(null); private set
+    var addProblem by mutableStateOf<String?>(null); private set
+    var submitting by mutableStateOf(false); private set
+
+    fun libraryId(f: Found) = f.title.id.takeIf { it > 0 } ?: library[f.kind]
+        ?.find { it.externalId(f.kind) == f.title.externalId(f.kind) }?.id
+
+    fun select(f: Found?) {
+        if (f != null) libraryId(f)?.let { open(Place.OfTitle(f.kind, it)); return }
+        adding = f
+        addProblem = null
+    }
+
+    fun add(f: Found, profile: Int, folder: String, search: Boolean, more: Extras) {
+        if (adding !== f || submitting) return
+        val kind = f.kind
+        libraryId(f)?.let { select(null); open(Place.OfTitle(kind, it)); return }
+        val api = apis[kind] ?: return
+        submitting = true
+        addProblem = null
         viewModelScope.launch {
-            var found: Found? = null
-            val problem = attempt {
-                // TMDB lists do not carry the id Sonarr needs, so ask for it.
-                val tvdb = if (x.kind == Kind.Sonarr && x.tvdb == 0L && x.tmdb > 0) tmdb?.detail(x.kind, x.tmdb)?.ids?.tvdb ?: 0 else x.tvdb
-                val id = if (x.kind == Kind.Sonarr) tvdb else x.tmdb
-                if (id == 0L) open(Place.Find(x.kind, x.title)) else found = api.find((if (x.kind == Kind.Sonarr) "tvdb:" else "tmdb:") + id).firstOrNull()
-            }
-            if (found == null && stack.lastOrNull() !is Place.Find) notice = Notice(problem ?: "${x.kind.label} does not know ${x.title}.")
-            done(found)
+            try {
+                val problem = attempt {
+                    val t = api.addTitle(f, profile, folder, search, more)
+                    if (apis[kind] !== api) return@attempt
+                    store.remember(kind, profile, folder)
+                    library[kind]?.let { titles ->
+                        library[kind] = (titles.filterNot { it.id == t.id } + t).sortedBy { it.sortTitle }
+                    }
+                    changes++
+                    if (adding === f) { select(null); open(Place.OfTitle(kind, t.id)) }
+                    notice = Notice("Added ${f.title.title} to ${kind.label}")
+                    if (kind !in library) readLibrary(kind)
+                }
+                if (problem != null) {
+                    if (adding === f) addProblem = problem else notice = Notice(problem)
+                }
+            } finally { submitting = false }
         }
     }
 
     fun open(place: Place) { if (stack.lastOrNull() != place) stack += place; if (place is Place.Job) openJob(place.id) }
     fun back() { if (stack.removeLastOrNull() is Place.Job) page = null }
+    fun clearStack() { stack.clear(); page = null }
 
     private fun openJob(id: Long) {
         page = Page(id)
@@ -344,8 +381,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
             try {
                 val problem = attempt { api.block() }
                 if (problem != null) notice = Notice(problem) else if (done != null) notice = Notice(done, undo)
-                if (problem == null) { ticks[kind] = 0; changes++; poll(kind) }
-                after()
+                if (problem == null) { ticks[kind] = 0; changes++; after(); poll(kind) }
             } finally { busy = false }
         }
     }
@@ -366,7 +402,11 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     fun unlock(i: QueueItem, password: String) = act("Password sent, unpacking ${i.title}") { change("POST", "queue/${i.id}/password", body("password" to password)) }
     fun discard(i: QueueItem) { leave(i.id); act("Deleted ${i.title}") { change("DELETE", "queue/${i.id}") } }
     fun retry(i: HistoryItem, password: String = "") = act("Trying ${i.title} again") { change("POST", "history/${i.id}/retry", body("password" to password)) }
-    fun remove(i: HistoryItem, files: Boolean) { leave(i.id); act("Removed ${i.title}") { change("DELETE", "history/${i.id}" + if (files) "?del_files=1" else "") } }
+    fun remove(i: HistoryItem, files: Boolean) {
+        leave(i.id)
+        if (i.archiveKey() in archived) { archived = archived - i.archiveKey(); store.archivedHistory = archived }
+        act("Removed ${i.title}") { change("DELETE", "history/${i.id}" + if (files) "?del_files=1" else "") }
+    }
     fun dismiss(w: Warning) = act(null) { change("POST", "warnings/${Uri.encode(w.key)}/dismiss") }
 
     /** Closes the add screen and shows what else was shared, such as torrents that came along with NZBs. */
@@ -427,19 +467,55 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
 
     var hidden by mutableStateOf(store.hidden); private set
     fun showRow(row: String, on: Boolean) { hidden = if (on) hidden - row else hidden + row; store.hidden = hidden }
+    var layout by mutableStateOf(store.layout); private set
+    fun arrange(value: LayoutPrefs) { layout = value; store.layout = value }
+    fun resetHome() {
+        hidden = emptySet()
+        store.hidden = hidden
+        arrange(layout.copy(rows = emptyList(), compact = false))
+    }
+
+    var widgets by mutableStateOf(store.widgets); private set
+    fun useWidgets(value: WidgetPrefs) {
+        widgets = value
+        store.widgets = value
+        refreshWidgets(getApplication())
+    }
+
+    var notify by mutableStateOf(store.notify); private set
+    fun useNotify(value: NotifyPrefs) {
+        val wasEnabled = notify.enabled
+        notify = value
+        store.notify = value
+        val app = getApplication<Application>()
+        if (!value.enabled) {
+            store.clearAllAlertSeen()
+            syncAlertSchedule(app, store)
+            return
+        }
+        if (!wasEnabled) {
+            store.clearAllAlertSeen()
+            viewModelScope.launch(Dispatchers.IO) { seedAlertBaselines(app) }
+        }
+        syncAlertSchedule(app, store)
+    }
 
     var lock by mutableStateOf(store.lock); private set
     var locked by mutableStateOf(store.lock)
-    fun useLock(on: Boolean) { store.lock = on; lock = on }
+    fun useLock(on: Boolean) {
+        store.lock = on
+        lock = on
+        refreshWidgets(getApplication())
+    }
 
     /** Writes a locked backup where the person chose. */
     fun backup(to: Uri, password: String) = viewModelScope.launch {
-        val b = Backup(links.mapValues { it.value.connection }, store.tmdb, theme, firstTab, hidden)
+        val b = Backup(links.mapValues { it.value.connection }, store.tmdb, theme, firstTab, hidden, layout, widgets, archived)
         val ok = withContext(Dispatchers.IO) { runCatching { getApplication<Application>().contentResolver.openOutputStream(to, "wt")!!.use { it.write(b.lock(password)) } }.isSuccess }
         notice = Notice(if (ok) "Backup saved" else "The backup could not be written there.")
     }
 
-    /** Brings back a backup. Services it does not name stay as they are. */
+    /** Brings back a backup. Services it does not name stay as they are. Notifications stay opt-in on each device. */
     fun restore(from: Uri, password: String) = viewModelScope.launch {
         val b = try {
             withContext(Dispatchers.IO) { openBackup(getApplication<Application>().contentResolver.openInputStream(from)?.use { it.readNBytes(1 shl 20) } ?: throw IOException(), password) }.also { b -> b.services.values.forEach { parseAddress(it.home); parseAddress(it.away) } }
@@ -450,13 +526,19 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         b.services.forEach { (k, c) -> forget(k); store.save(k, c); apis[k] = Api(c, k); links[k] = Link(c); viewModelScope.launch { poll(k) } }
         b.tmdb?.let { store.tmdb = it; tmdb = Tmdb(it) }
         useTheme(b.theme); startOn(b.firstTab); store.hidden = b.hidden; hidden = b.hidden
+        arrange(b.layout)
+        useWidgets(b.widgets)
+        if (Kind.NZBduck in b.services || b.archived.isNotEmpty()) {
+            archived = b.archived
+            store.archivedHistory = archived
+        }
         readHome(again = true)
+        refreshWidgets(getApplication())
         notice = Notice("Restored ${count(b.services.size)}".replace("item", "service"))
     }
 
     /** The profile and folder last used for adding to a manager. */
     fun remembered(kind: Kind) = store.remembered(kind)
-    fun remember(kind: Kind, profile: Int, folder: String) = store.remember(kind, profile, folder)
 
     /** Reads NZBs and torrents another app handed over. Nothing is sent until the person taps Add. */
     fun receive(uris: List<Uri>) = viewModelScope.launch {
@@ -517,6 +599,17 @@ suspend fun attempt(block: suspend () -> Unit): String? = try { block(); null } 
 
 /** The id Sonarr and Radarr know an NZBduck job by. */
 fun nzbDownload(id: Long) = "SABnzbd_nzo_$id"
+
+/** Stable local archive marker for a history entry. */
+fun HistoryItem.archiveKey() = "$id:$completedAt"
+
+/** Filters NZBduck history by active vs archived, failure/category chip and search words. */
+fun filterHistory(all: List<HistoryItem>, archived: Set<String>, filter: String, query: String): List<HistoryItem> {
+    val words = query.trim()
+    val pool = if (filter == "Archived") all.filter { it.archiveKey() in archived } else all.filter { it.archiveKey() !in archived }
+    return pool.filter { words.isEmpty() || it.name.replace('.', ' ').contains(words, true) || it.name.contains(words, true) }
+        .filter { filter == "All" || filter == "Archived" || filter == "Failed" && it.failed || it.category == filter }
+}
 
 val QueueItem.title get() = ReleaseName.parse(name).title
 val HistoryItem.title get() = ReleaseName.parse(name).title

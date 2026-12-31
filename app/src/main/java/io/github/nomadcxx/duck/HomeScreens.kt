@@ -2,6 +2,9 @@ package io.github.nomadcxx.duck
 
 import android.content.Intent
 import android.net.Uri
+import androidx.core.net.toUri
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -14,6 +17,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -26,57 +30,82 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.time.LocalDate
 import java.util.Locale
 
-/** The front page: what is happening, what is new, and what to add next. */
+fun DuckModel.homeRows(): List<String> {
+    val lists = tmdb?.shelves(LocalDate.now())?.map { it.first }
+        ?: listOf("Trending movies", "New shows", "Popular movies", "Popular on TV this week")
+    val tmdbRows = if (tmdb != null) listOf("Streaming on", "Genres") else emptyList()
+    val defaults = listOf("Banner") + tmdbRows + listOf("Coming up", "Just added") +
+        lists + RECOMMENDED + home.shelves.map { it.name } + listOf("Status", "Server health", "Space")
+    return defaults.orderedBy(layout.rows)
+}
+
+/** The front page: what is trending, coming up, newly added, and what to add next. */
 @Composable
-fun Home(m: DuckModel, toNow: () -> Unit, toServices: () -> Unit) {
+fun Home(m: DuckModel, kind: Kind?, choose: (Kind?) -> Unit, edit: () -> Unit, toTab: (Tab) -> Unit) {
     val p = LocalPalette.current
     LaunchedEffect(m.links.keys.toSet(), m.tmdb) { m.readHome() }
-    var about by rememberSaveable { mutableStateOf<Kind?>(null) }
-    val kind = about
-    val menu = load(m.tmdb, kind) { if (kind == null) null else m.tmdb?.let { it.genres(kind) to it.providers(kind) } }
+    val source = m.tmdb
+    val menu = load(source, kind) { if (kind == null) null else source?.let { it.genres(kind) to it.providers(kind) } }
+    val width = if (m.layout.compact) 88.dp else WIDE
+    val height = width * 1.5f
     Pull({ m.readHome(again = true)?.join() }) { LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-        item("about") { Row(Modifier.padding(16.dp, 6.dp), Arrangement.spacedBy(8.dp)) { listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) -> Chip(name, k == about) { about = k } } } }
-        if (kind == null && "Status" !in m.hidden && (m.has(Kind.NZBduck) || m.has(Kind.QBittorrent))) item("status") { Status(m, toNow) }
+        item("about") {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp)) {
+                listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
+                    HomeFilterPill(name, k == kind, Modifier.weight(1f)) { choose(k) }
+                }
+            }
+        }
         val h = m.home
         val coming = h.coming.filter { kind == null || it.place.kind == kind }
         val added = h.added.filter { kind == null || it.place.kind == kind }
         val top = h.shelves.firstOrNull { (kind == null || it.kind == kind) && it.name.startsWith("Trending") }?.picks.orEmpty().filter { it.backdrop.isNotEmpty() }.take(6)
-        if (top.isNotEmpty() && "Banner" !in m.hidden) item("stage") { Box(Modifier.padding(vertical = 8.dp)) { Stage(m, top) } }
-        menu.value?.let { (genres, providers) ->
-            item("streaming") { Section("Streaming on"); Strip(providers) { x -> Chip(x.name, false) { m.open(Place.Browse(x.name, kind!!, m.tmdb!!.streamingOn(kind, x.id))) } } }
-            item("genres") { Section("Genres"); Strip(genres) { x -> Chip(x.name, false) { m.open(Place.Browse(x.name, kind!!, m.tmdb!!.ofGenre(kind, x.id))) } } }
-        }
-        if (coming.isNotEmpty() && "Coming up" !in m.hidden) item("coming") {
-            Section("Coming up")
-            Strip(coming) { d -> Card(d.title, "${shortDay(d.day)}, ${d.detail}", { m.open(d.place) }) { Cover(m, d.place, d.place.kind.tile, WIDE, TALL) } }
-        }
-        if (added.isNotEmpty() && "Just added" !in m.hidden) item("added") {
-            Section("Just added")
-            Strip(added) { d -> Card(d.title, d.detail, { m.open(d.place) }) { Cover(m, d.place, d.place.kind.tile, WIDE, TALL) } }
-        }
-        items(h.shelves.filter { (kind == null || it.kind == kind) && it.name !in m.hidden }, { it.name }) { s ->
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp).clickable(onClickLabel = "Show all", role = Role.Button) { m.open(Place.Browse(s.name, s.kind, s.path)) }.heightIn(min = 48.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(s.name, Modifier.weight(1f).semantics { heading() }, p.text, style = Type.section)
-                Text("Show all", color = p.text2, style = Type.small)
+        val shelves = h.shelves.filter { kind == null || it.kind == kind }.associateBy { it.name }
+        val healthIssues = if (kind == null) m.arr.toSortedMap().flatMap { (k, a) -> a.health.filter { it.type != "ok" }.map { k.label to it.message } } else emptyList()
+        val items = m.live.queue?.items.orEmpty()
+        val needs = items.count { it.needsPassword } + m.arr.values.sumOf { a -> a.queue.count { it.stuck } } + m.torrents.count { it.broken } + m.tasks.size
+        val activeDownloads = items.size + m.torrents.size > 0 || m.live.queue?.paused == true || needs > 0
+        if (menu.problem != null) item("menuError") { Waiting(menu, "") }
+        for (name in m.homeRows() - m.hidden) when (name) {
+            "Banner" -> if (top.isNotEmpty()) item(name) { Box(Modifier.padding(top = 6.dp, bottom = 8.dp)) { Stage(m, top) } }
+            "Streaming on" -> if (source != null && kind != null) menu.value?.second?.let { providers ->
+                item(name) { Section(name); Strip(providers) { x -> Chip(x.name, false) { m.open(Place.Browse(x.name, kind, source.streamingOn(kind, x.id))) } } }
             }
-            Strip(s.picks.take(15)) { x -> PickCard(m, x) }
-        }
-        if (kind == null && "Space" !in m.hidden && h.disks.isNotEmpty()) item("disks") {
-            Section("Space")
-            Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp, 14.dp), Arrangement.spacedBy(12.dp)) {
-                h.disks.forEach { d ->
-                    Column {
-                        Row { Text(d.path, Modifier.weight(1f), p.text, style = Type.small, maxLines = 1, overflow = TextOverflow.MiddleEllipsis); Text("${size(d.freeSpace)} free", color = p.text2, style = Type.small) }
-                        Box(Modifier.padding(top = 6.dp).fillMaxWidth().height(6.dp).clip(RoundedCornerShape(9.dp)).background(p.top)) { Box(Modifier.fillMaxHeight().fillMaxWidth((1f - d.freeSpace.toFloat() / d.totalSpace).coerceIn(0f, 1f)).background(p.text2)) }
+            "Genres" -> if (source != null && kind != null) menu.value?.first?.let { genres ->
+                item(name) { Section(name); Strip(genres) { x -> Chip(x.name, false) { m.open(Place.Browse(x.name, kind, source.ofGenre(kind, x.id))) } } }
+            }
+            "Coming up", "Just added" -> {
+                val dates = if (name == "Coming up") coming else added
+                if (dates.isNotEmpty()) item(name) {
+                    Section(name)
+                    Strip(dates) { d ->
+                        val info = if (name == "Coming up") "${shortDay(d.day)}, ${d.detail}" else d.detail
+                        Card(d.title, info, { m.open(d.place) }, width) { Cover(m, d.place, d.place.kind.tile, width, height) }
                     }
                 }
             }
+            "Status" -> if (kind == null && activeDownloads && (m.has(Kind.NZBduck) || m.has(Kind.QBittorrent))) {
+                item(name) { Status(m, toTab) }
+            }
+            "Server health" -> if (kind == null && healthIssues.isNotEmpty()) {
+                item(name) { HealthCard(healthIssues) { toTab(Tab.Services) } }
+            }
+            "Space" -> if (kind == null && h.disks.isNotEmpty()) item(name) { Space(h.disks) }
+            else -> shelves[name]?.let { s -> item(name) {
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp).clickable(onClickLabel = "Show all", role = Role.Button) { m.open(Place.Browse(name, s.kind, s.path)) }.heightIn(min = 48.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(name, Modifier.weight(1f).semantics { heading() }, p.text, style = Type.section)
+                    Text("Show all", color = p.text2, style = Type.small)
+                }
+                Strip(s.picks.take(15)) { x -> PickCard(m, x, width) }
+            } }
         }
         h.problems.forEach { why -> item(why) { Text(why, Modifier.padding(20.dp, 10.dp), p.text2, style = Type.small) } }
         if (h.reading && h.shelves.isEmpty()) item("reading") { Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) { CircularProgressIndicator(color = p.orange) } }
@@ -84,30 +113,108 @@ fun Home(m: DuckModel, toNow: () -> Unit, toServices: () -> Unit) {
             Column(Modifier.padding(16.dp, 14.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp), Arrangement.spacedBy(12.dp)) {
                 Text(listOf(Kind.Sonarr, Kind.Radarr).filter { !m.has(it) }.joinToString(" and ") { it.label }.let { "Connect $it" }, color = p.text, style = Type.title)
                 Text("Then you can add what you find here, and see what is coming up and what just arrived.", color = p.text2, style = Type.body)
-                Pill("Open Services", main = true, onClick = toServices)
+                Pill("Open Services", main = true) { toTab(Tab.Services) }
             }
+        }
+        if (h.shelves.isNotEmpty() || coming.isNotEmpty() || added.isNotEmpty() || h.disks.isNotEmpty()) {
+            item("customise") { Box(Modifier.padding(16.dp, 12.dp)) { SheetRow(Icons.tune, "Customise Home", onClick = edit) } }
         }
         if (h.shelves.any { it.credit.isNotEmpty() }) item("credit") { Text(h.shelves.first { it.credit.isNotEmpty() }.credit, Modifier.padding(20.dp, 14.dp), p.text2, style = Type.small) }
     } }
 }
 
 private val WIDE = 112.dp
-private val TALL = 168.dp
 
 @Composable
-private fun Status(m: DuckModel, open: () -> Unit) {
+private fun HomeFilterPill(text: String, on: Boolean, modifier: Modifier = Modifier, pick: () -> Unit) {
     val p = LocalPalette.current
+    Box(
+        modifier.height(36.dp).clip(RoundedCornerShape(11.dp)).background(if (on) p.tint else p.high)
+            .selectable(on, role = Role.RadioButton, onClick = pick).padding(horizontal = 8.dp),
+        Alignment.Center,
+    ) {
+        Text(
+            text,
+            color = if (on) p.onTint else p.text2,
+            style = Type.label.copy(fontSize = 13.sp, lineHeight = 17.sp),
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun HealthCard(issues: List<Pair<String, String>>, open: () -> Unit) {
+    val p = LocalPalette.current
+    val (who, msg) = issues.first()
+    Section("Server health")
+    Row(
+        Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.low)
+            .clickable(onClickLabel = "Open Services", role = Role.Button, onClick = open)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        Arrangement.spacedBy(12.dp),
+        Alignment.CenterVertically,
+    ) {
+        Icon(Icons.warn, null, Modifier.size(20.dp), p.gold)
+        Column(Modifier.weight(1f)) {
+            Text(if (issues.size == 1) "$who health notice" else "${issues.size} server health notices", color = p.text, style = Type.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (msg.isNotEmpty()) Text(msg, color = p.text2, style = Type.small, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(Icons.next, null, Modifier.size(18.dp), p.text2)
+    }
+}
+
+@Composable
+private fun Space(disks: List<Disk>) {
+    val p = LocalPalette.current
+    Section("Space")
+    Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp, 14.dp), Arrangement.spacedBy(12.dp)) {
+        disks.forEach { d ->
+            Column {
+                Row { Text(d.path, Modifier.weight(1f), p.text, style = Type.small, maxLines = 1, overflow = TextOverflow.MiddleEllipsis); Text("${size(d.freeSpace)} free", color = p.text2, style = Type.small) }
+                Box(Modifier.padding(top = 6.dp).fillMaxWidth().height(6.dp).clip(RoundedCornerShape(9.dp)).background(p.top)) { Box(Modifier.fillMaxHeight().fillMaxWidth((1f - d.freeSpace.toFloat() / d.totalSpace).coerceIn(0f, 1f)).background(p.text2)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Status(m: DuckModel, open: (Tab) -> Unit) {
+    val p = LocalPalette.current
+    val hasNzb = m.has(Kind.NZBduck)
+    val hasTor = m.has(Kind.QBittorrent)
     val items = m.live.queue?.items.orEmpty()
-    val speed = (m.live.queue?.speed ?: 0) + m.torrents.sumOf { it.dlspeed }
+    val nzbSpeed = m.live.queue?.speed ?: 0
+    val torSpeed = m.torrents.sumOf { it.dlspeed }
+    val speed = nzbSpeed + torSpeed
     val needs = items.count { it.needsPassword } + m.arr.values.sumOf { a -> a.queue.count { it.stuck } } + m.torrents.count { it.broken } + m.tasks.size
     val busy = items.size + m.torrents.size
-    Row(Modifier.padding(16.dp, 6.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).clickable(onClickLabel = "Open Now", role = Role.Button, onClick = open).padding(18.dp, 14.dp), Arrangement.spacedBy(14.dp), Alignment.CenterVertically) {
+    val target = when {
+        hasTor && !hasNzb -> Tab.Torrents
+        hasNzb && !hasTor -> Tab.Usenet
+        (torSpeed > 0 || m.torrents.isNotEmpty()) && items.isEmpty() && nzbSpeed == 0L -> Tab.Torrents
+        else -> Tab.Usenet
+    }
+    val subtitle = when {
+        busy == 0 -> if (hasNzb && hasTor) "Usenet and torrents are idle" else "The queue is empty"
+        items.isNotEmpty() && m.torrents.isNotEmpty() -> "Usenet ${items.size} · Torrents ${m.torrents.size}"
+        m.torrents.isNotEmpty() -> "${count(m.torrents.size)} in Torrents"
+        else -> "${count(items.size)} in Usenet"
+    }
+    Section("Downloads")
+    Row(
+        Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.low)
+            .clickable(onClickLabel = "Open ${target.label}", role = Role.Button) { open(target) }
+            .padding(16.dp, 12.dp),
+        Arrangement.spacedBy(14.dp),
+        Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f)) {
-            Text(if (busy == 0) "Nothing downloading" else if (m.live.queue?.paused == true) "Queue is paused" else if (speed > 0) "${size(speed)}/s" else "Waiting", color = p.text, style = Type.title)
-            Text(if (busy == 0) "The queue is empty" else "${count(busy)} in the queue", color = p.text2, style = Type.small)
+            Text(if (busy == 0) "Attention needed" else if (m.live.queue?.paused == true && torSpeed == 0L) "Queue is paused" else if (speed > 0) "${size(speed)}/s" else "Waiting", color = p.text, style = Type.title)
+            Text(subtitle, color = p.text2, style = Type.small)
         }
         if (needs > 0) Text(if (needs == 1) "1 needs you" else "$needs need you", Modifier.clip(RoundedCornerShape(12.dp)).background(p.goldBg).padding(12.dp, 8.dp), p.onGold, style = Type.label)
-        else Sparkline(m.live.speeds, Modifier.width(96.dp).height(36.dp))
+        else Sparkline(m.live.speeds, Modifier.width(88.dp).height(32.dp))
     }
 }
 
@@ -177,15 +284,28 @@ private fun Stage(m: DuckModel, picks: List<Pick>) {
     val pages = androidx.compose.foundation.pager.rememberPagerState { picks.size }
     androidx.compose.foundation.pager.HorizontalPager(pages, contentPadding = PaddingValues(horizontal = 16.dp), pageSpacing = 10.dp,
         // Two or more side by side where one would fill the screen.
-        pageSize = if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 600) androidx.compose.foundation.pager.PageSize.Fill else androidx.compose.foundation.pager.PageSize.Fixed(300.dp)) { n ->
+        pageSize = if (LocalWindowInfo.current.containerDpSize.width < 600.dp) androidx.compose.foundation.pager.PageSize.Fill else androidx.compose.foundation.pager.PageSize.Fixed(300.dp)) { n ->
         val x = picks[n]
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(24.dp)).clickable(role = Role.Button) { m.open(Place.Preview(x)) }) {
             Poster(x.backdrop, null, x.backdrop, x.kind.tile, Modifier.fillMaxSize())
             // Dark in both themes, because the words sit on the picture.
             Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(0.35f to androidx.compose.ui.graphics.Color.Transparent, 1f to androidx.compose.ui.graphics.Color(0xE6111318))))
+            Row(Modifier.padding(14.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xD9111318)).padding(10.dp, 6.dp),
+                Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+                Icon(if (x.kind == Kind.Sonarr) Icons.tv else Icons.film, null, Modifier.size(16.dp), Color.White)
+                Text("Trending ${x.kind.one}", color = Color.White, style = Type.tab)
+            }
             Column(Modifier.align(Alignment.BottomStart).padding(18.dp, 14.dp)) {
                 Text(x.title, color = androidx.compose.ui.graphics.Color(0xFFF1F4F9), style = Type.heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(x.facts(m), color = androidx.compose.ui.graphics.Color(0xFFD3DAE5), style = Type.small)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(x.facts(m), Modifier.weight(1f), Color(0xFFF1F4F9), style = Type.small)
+                    if (picks.size > 1) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        repeat(picks.size) { i ->
+                            Box(Modifier.size(if (i == n) 16.dp else 6.dp, 6.dp).clip(RoundedCornerShape(3.dp))
+                                .background(if (i == n) Obsidian.orange else Color.White.copy(alpha = .6f)))
+                        }
+                    }
+                }
             }
         }
     }
@@ -231,15 +351,27 @@ fun More(m: DuckModel, kind: Kind, d: TmdbDetail) {
 fun PreviewPage(m: DuckModel, x: Pick) {
     val p = LocalPalette.current
     val context = LocalContext.current
-    var adding by remember { mutableStateOf<Found?>(null) }
-    var looking by remember { mutableStateOf(false) }
-    val detail = load(x.tmdb, m.tmdb) { if (x.tmdb > 0) m.tmdb?.detail(x.kind, x.tmdb) else null }.value
-    val mine = m.owned(x)
+    var looking by rememberSaveable { mutableStateOf(false) }
+    val read = load(x.tmdb, m.tmdb) { if (x.tmdb > 0) m.tmdb?.detail(x.kind, x.tmdb) else null }
+    val detail = read.value
+    val tvdb = x.tvdb.takeIf { it > 0 } ?: detail?.ids?.tvdb ?: 0
+    val mine = m.owned(x.copy(tvdb = tvdb))
+    // Reuse the preview's TVDB mapping. Leaving the preview cancels the lookup.
+    val waitingForId = x.kind == Kind.Sonarr && tvdb == 0L && x.tmdb > 0 && m.tmdb != null && detail == null && read.problem == null
+    LaunchedEffect(looking, waitingForId) {
+        if (!looking || waitingForId) return@LaunchedEffect
+        val problem = attempt {
+            val f = m.api(x.kind)?.findById(if (x.kind == Kind.Sonarr) tvdb else x.tmdb)
+            if (f == null) m.open(Place.Find(x.kind, x.title)) else m.select(f)
+        }
+        if (problem != null) m.notice = Notice(problem)
+        looking = false
+    }
     val genres = x.genres.ifEmpty { detail?.genres.orEmpty().map { it.name } }
     val made = x.made.ifEmpty { (if (x.kind == Kind.Sonarr) detail?.networks else detail?.studios)?.firstOrNull()?.name.orEmpty() }
     val minutes = if (x.minutes > 0) x.minutes else detail?.let { if (it.runtime > 0) it.runtime else it.episodeRuntime.firstOrNull() } ?: 0
     val trailer = x.trailer.ifEmpty { detail?.trailer.orEmpty() }
-    PageTop(m, "")
+    PageTop(m, if (x.kind == Kind.Sonarr) "Show" else "Movie", x.kind)
     Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp, 0.dp, 20.dp, 28.dp), Arrangement.spacedBy(14.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Poster(x.poster, null, x.poster, x.kind.tile, Modifier.size(120.dp, 180.dp))
@@ -255,14 +387,12 @@ fun PreviewPage(m: DuckModel, x: Pick) {
             !m.has(x.kind) -> Text("Connect ${x.kind.label} in Services to add this.", color = p.badText, style = Type.title)
             else -> Pill(if (looking) "Looking it up" else if (x.owned) "Open in your library" else "Add to ${x.kind.label}", Modifier.fillMaxWidth(), main = true, enabled = !looking) {
                 looking = true
-                m.lookUp(x) { looking = false; if (it != null) if (it.title.id > 0) m.open(Place.OfTitle(x.kind, it.title.id)) else adding = it }
             }
         }
         if (trailer.isNotEmpty()) Pill("Watch the trailer", Modifier.fillMaxWidth()) {
-            try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=" + Uri.encode(trailer)))) } catch (_: android.content.ActivityNotFoundException) { m.notice = Notice("There is no app to play it.") }
+            try { context.startActivity(Intent(Intent.ACTION_VIEW, ("https://www.youtube.com/watch?v=" + Uri.encode(trailer)).toUri())) } catch (_: android.content.ActivityNotFoundException) { m.notice = Notice("There is no app to play it.") }
         }
         if (x.overview.isNotEmpty()) Text(x.overview, color = p.text2, style = Type.body)
         if (detail != null) More(m, x.kind, detail)
     }
-    adding?.let { f -> AddTitle(m, x.kind, f, { adding = null }) { adding = null } }
 }

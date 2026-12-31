@@ -1,1 +1,16 @@
-<resources><color name="widget_back">#181C23</color><color name="widget_text">#F1F4F9</color><color name="widget_text2">#A3ADBD</color></resources>
+<resources>
+    <color name="widget_back">#171A21</color>
+    <color name="widget_card">#202530</color>
+    <color name="widget_line">#1AE2E8F0</color>
+    <color name="widget_text">#F1F4F9</color>
+    <color name="widget_text2">#A5B0C1</color>
+    <color name="widget_sonarr">#67D1FF</color>
+    <color name="widget_radarr">#C4B5FD</color>
+    <color name="widget_usenet">#F97316</color>
+    <color name="widget_torrent">#38BDF8</color>
+    <color name="widget_good">#34D399</color>
+    <color name="widget_bad">#F87171</color>
+    <color name="widget_badge_bg">#33F97316</color>
+    <color name="widget_good_bg">#2934D399</color>
+    <color name="widget_bad_bg">#29F87171</color>
+</resources>

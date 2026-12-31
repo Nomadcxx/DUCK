@@ -23,7 +23,7 @@ android {
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             // The builder's own debug key, so a new build installs over the old one. A store release would need its own.
-            signingConfig = signingConfigs.getByName("debug")
+            if (!project.hasProperty("unsignedRelease")) signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {
@@ -31,6 +31,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { compose = true }
+    lint { htmlReport = false; textReport = true }
 }
 
 dependencies {

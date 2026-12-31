@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -20,10 +21,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -31,24 +39,24 @@ val Kind.many get() = if (this == Kind.Sonarr) "Shows" else "Movies"
 val Kind.one get() = if (this == Kind.Sonarr) "show" else "movie"
 /** Picks the right stand-in picture. */
 val Kind.tile get() = if (this == Kind.Sonarr) "tv" else "movies"
-private val COMING = "Coming up"
+const val COMING = "Coming up"
 
 @Composable
-fun Library(m: DuckModel, connect: (Kind) -> Unit, show: (Over) -> Unit) {
+fun Library(m: DuckModel, kinds: List<Kind>, selected: String, choose: (String) -> Unit, connect: (Kind) -> Unit, show: (Over) -> Unit) {
     val p = LocalPalette.current
-    val kinds = listOf(Kind.Sonarr, Kind.Radarr).filter { m.has(it) }
     if (kinds.isEmpty()) {
         Empty("No library connected", "Connect Sonarr for shows or Radarr for movies.")
         Row(Modifier.padding(horizontal = 32.dp), Arrangement.spacedBy(8.dp)) { listOf(Kind.Sonarr, Kind.Radarr).forEach { k -> Pill(k.label, Modifier.weight(1f), main = true) { connect(k) } } }
         return
     }
-    var tab by rememberSaveable { mutableStateOf(kinds.first().many) }
+    val pages = listOf(COMING, "On the way", "Wanted", "History") + if (Kind.Radarr in kinds) listOf("Collections") else emptyList()
+    val tabs = kinds.map { it.many } + pages
+    val tab = selected.takeIf { it in tabs } ?: tabs.first()
     val kind = kinds.find { it.many == tab }
-    val pages = listOf(COMING, "On the way", "Wanted") + if (Kind.Radarr in kinds) listOf("Collections") else emptyList()
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) {
-        (kinds.map { it.many } + pages).forEach { t -> Chip(t, t == tab || t == COMING && kind == null && tab !in pages) { tab = t } }
+        tabs.forEach { t -> Chip(t, t == tab, slim = true) { choose(t) } }
     }
-    if (kind == null) { when (tab) { "Wanted" -> Wanted(m, kinds); "On the way" -> Arriving(m, kinds, show); "Collections" -> Collections(m); else -> Coming(m, kinds) }; return }
+    if (kind == null) { when (tab) { "Wanted" -> Wanted(m, kinds); "On the way" -> Arriving(m, kinds, show); "History" -> LibraryHistory(m, kinds); "Collections" -> Collections(m); else -> Coming(m, kinds) }; return }
     Offline(m, kind) { connect(kind) }
     var words by rememberSaveable(kind) { mutableStateOf("") }
     var filter by rememberSaveable(kind) { mutableStateOf("All") }
@@ -66,7 +74,6 @@ fun Library(m: DuckModel, connect: (Kind) -> Unit, show: (Over) -> Unit) {
                 Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                     OutlinedTextField(words, { words = it }, Modifier.weight(1f), placeholder = { Text("Filter ${all.size} ${kind.many.lowercase()}") }, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
                     Square(Icons.tune, "Sort") { sorting = true }
-                    Square(Icons.plus, "Add a ${kind.one}", main = true) { m.open(Place.Find(kind)) }
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) { (listOf("All", "Missing", "Complete") + (if (kind == Kind.Sonarr) listOf("Running", "Ended") else emptyList()) + "Not monitored").forEach { f -> Chip(f, f == filter) { filter = f } } }
             }
@@ -78,7 +85,10 @@ fun Library(m: DuckModel, connect: (Kind) -> Unit, show: (Over) -> Unit) {
                 Text(t.says(kind), Modifier.padding(start = 3.dp, bottom = 3.dp), if (t.wanting(kind)) p.badText else p.text2, style = Type.small, maxLines = 1)
             }
         }
-        if (shown.isEmpty()) item("none", { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { Empty("Nothing matches", "Change the filter, or tap + to add a ${kind.one}.") }
+        if (shown.isEmpty()) item("none", { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+            Empty(if (all.isEmpty()) "No ${kind.many.lowercase()} yet" else "Nothing matches", "Search ${kind.label} to add a ${kind.one}.")
+            Box(Modifier.fillMaxWidth(), Alignment.Center) { Pill("Search ${kind.label}", main = true) { m.open(Place.Find(kind, words.trim())) } }
+        }
     } }
     if (sorting) Sheet({ sorting = false }) {
         SheetTitle("Sort by")
@@ -88,16 +98,32 @@ fun Library(m: DuckModel, connect: (Kind) -> Unit, show: (Over) -> Unit) {
 }
 
 @Composable
-private fun Coming(m: DuckModel, kinds: List<Kind>) {
+fun CalendarMark(kind: Kind) {
     val p = LocalPalette.current
-    var month by rememberSaveable { mutableStateOf(false) }
-    Row(Modifier.padding(16.dp, 0.dp, 16.dp, 4.dp), Arrangement.spacedBy(8.dp)) { Toggle("List", !month) { month = false }; Toggle("Month", month) { month = true } }
+    val tv = kind == Kind.Sonarr
+    Box(Modifier.size(8.dp).clip(RoundedCornerShape(if (tv) 8.dp else 1.dp)).background(if (tv) p.download else p.unpack))
+}
+
+@Composable
+private fun Coming(m: DuckModel, available: List<Kind>) {
+    val month = m.layout.month
+    var only by rememberSaveable { mutableStateOf<Kind?>(null) }
+    val kinds = available.filter { only == null || it == only }.ifEmpty { available }
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+        Chip("List", !month) { m.arrange(m.layout.copy(month = false)) }
+        Chip("Month", month) { m.arrange(m.layout.copy(month = true)) }
+        VerticalDivider(Modifier.height(24.dp))
+        if (available.size == 1) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) { CalendarMark(available[0]); Text(available[0].many, color = LocalPalette.current.text2, style = Type.small) } else available.forEach { k ->
+            FilterChip(only == k, { only = if (only == k) null else k }, { Text(k.many, style = Type.label) },
+                leadingIcon = { CalendarMark(k) }, modifier = Modifier.heightIn(min = 48.dp))
+        }
+    }
     if (month) { Month(m, kinds); return }
     val today = LocalDate.now()
-    val read = load(kinds, today) { m.coming(kinds.mapNotNull { m.api(it) }, today.minusDays(7), today.plusDays(28)).groupBy { it.day } }
+    val read = load(kinds, today) { coming(kinds.mapNotNull { m.api(it) }, today.minusDays(7), today.plusDays(28)).groupBy { it.day } }
     val days = read.value
     if (days == null) { Waiting(read, "Reading the calendar"); return }
-    if (days.isEmpty()) { Empty("Nothing coming up", "No monitored episode or movie comes out in the next four weeks."); return }
+    if (days.isEmpty()) { Empty("Nothing coming up", "No releases in this view for the next four weeks."); return }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         days.forEach { (d, list) ->
             item("d$d") { Section(if (d == today.plusDays(1)) "Tomorrow" else day(d.atTime(12, 0).atZone(ZoneId.systemDefault()).toEpochSecond()), count(list.size)) }
@@ -114,6 +140,7 @@ private fun Coming(m: DuckModel, kinds: List<Kind>) {
 fun DatedRow(m: DuckModel, x: Dated) {
     val p = LocalPalette.current
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button) { m.open(x.place) }.padding(14.dp, 10.dp), Arrangement.spacedBy(13.dp), Alignment.CenterVertically) {
+        CalendarMark(x.place.kind)
         Cover(m, x.place, x.place.kind.tile)
         Column(Modifier.weight(1f)) {
             Text(x.title, color = p.text, style = Type.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -135,7 +162,7 @@ fun TitlePage(m: DuckModel, kind: Kind, id: Long) {
     val t = read.value
     LaunchedEffect(t) { if (t != null) m.noted(kind, t) }
     var menu by remember { mutableStateOf("") }
-    PageTop(m, "", kind) { if (t != null) Square(Icons.more, "More", plain = true) { menu = "menu" } }
+    PageTop(m, kind.label, kind) { if (t != null) Square(Icons.more, "More", plain = true) { menu = "menu" } }
     if (t == null) { Waiting(read, "Reading the ${kind.one}"); return }
     fun change(done: String, undo: (() -> Unit)? = null, block: suspend Api.() -> Unit) = m.act(kind, done, undo, after = { read.again(); episodes.again() }, block = block)
     fun monitor(on: Boolean) { change(if (on) "Monitoring ${t.title}" else "No longer monitoring ${t.title}", { m.act(kind, null, after = { read.again() }) { monitor(id, !on) } }) { monitor(id, on) } }
@@ -279,78 +306,161 @@ private fun Release.facts() = listOf(
 ).filter { it.isNotEmpty() }.joinToString(", ")
 
 @Composable
-fun FindPage(m: DuckModel, start: Kind, first: String) {
+fun FindPage(m: DuckModel, place: Place.Find) {
     val p = LocalPalette.current
-    var kind by rememberSaveable { mutableStateOf(start) }
-    var words by rememberSaveable { mutableStateOf(first) }
-    var asked by rememberSaveable { mutableStateOf(first) }
-    var picked by remember { mutableStateOf<Found?>(null) }
-    val read = load(kind, asked) { if (asked.isBlank()) emptyList() else m.api(kind)?.find(asked) }
+    val kind = place.kind
+    val asked = place.asked
+    val read = load(kind, asked) { if (asked.isEmpty()) emptyList() else m.api(kind)?.find(asked) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    fun ask() { asked = words.trim(); keyboard?.hide() }
-    PageTop(m, "Add a ${kind.one}", kind)
-    Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-        OutlinedTextField(words, { words = it }, Modifier.weight(1f), label = { Text("Name of the ${kind.one}") }, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search), keyboardActions = KeyboardActions { ask() })
+    fun ask() {
+        val query = place.words.trim()
+        if (query == asked && read.problem != null) read.again()
+        place.asked = query
+        keyboard?.hide()
+    }
+    PageTop(m, "Add to ${kind.label}", kind)
+    if (m.has(Kind.Sonarr) && m.has(Kind.Radarr)) {
+        Row(Modifier.padding(16.dp, 6.dp), Arrangement.spacedBy(8.dp)) {
+            listOf(Kind.Sonarr, Kind.Radarr).forEach { k ->
+                Chip(k.many, k == kind, Modifier.weight(1f)) { place.kind = k; ask() }
+            }
+        }
+    }
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    Row(Modifier.padding(16.dp, 8.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+        OutlinedTextField(place.words, { place.words = it }, Modifier.weight(1f).focusRequester(focus),
+            label = { Text(if (kind == Kind.Sonarr) "Show title or tvdb:ID" else "Movie title or tmdb:ID") },
+            singleLine = true, shape = MaterialTheme.shapes.large,
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions { ask() })
         Square(Icons.search, "Search", main = true) { ask() }
     }
-    if (m.has(Kind.Sonarr) && m.has(Kind.Radarr)) Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp)) { listOf(Kind.Sonarr, Kind.Radarr).forEach { k -> Chip(k.many, k == kind) { kind = k } } }
+    LaunchedEffect(Unit) { if (asked.isEmpty() && m.adding == null) focus.requestFocus() }
+    if (asked.isEmpty()) return
     val found = read.value
-    if (found == null) { Waiting(read, "Searching"); return }
-    if (found.isEmpty()) { if (asked.isNotEmpty()) Empty("Nothing found", "Check the spelling, or try fewer words."); return }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+    if (found == null) { Waiting(read, "Searching ${kind.label}"); return }
+    if (found.isEmpty()) { Empty("Nothing found", "Check the spelling or try fewer words."); return }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp)) {
         itemsIndexed(found) { n, f ->
             val t = f.title
+            val owned = m.libraryId(f) != null
             GroupedRow(n, found.size) {
-                Row(Modifier.fillMaxWidth().clickable(role = Role.Button) { if (t.id > 0) m.open(Place.OfTitle(kind, t.id)) else picked = f }.padding(14.dp, 12.dp), Arrangement.spacedBy(13.dp), Alignment.CenterVertically) {
-                    if (t.remotePoster.startsWith("https://")) Poster(t.remotePoster, null, t.remotePoster, kind.tile, Modifier.size(58.dp, 84.dp)) else Tile(kind.tile, 58.dp, 84.dp)
-                    Column(Modifier.weight(1f)) {
+                Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = if (owned) "Open in library" else "Choose how to add") {
+                    keyboard?.hide()
+                    m.select(f)
+                }.padding(14.dp, 12.dp), Arrangement.spacedBy(13.dp), Alignment.CenterVertically) {
+                    LookupPoster(t, kind)
+                    Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
                         Text(t.title, color = p.text, style = Type.title)
-                        Text(listOf(if (t.year > 0) "${t.year}" else "", t.network.ifEmpty { t.studio }).filter { it.isNotEmpty() }.joinToString(", "), color = p.text2, style = Type.small)
-                        Text(t.overview, color = p.text2, style = Type.small, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(t.facts(), color = p.text2, style = Type.small)
+                        if (owned) Text("In library", color = p.goodInk, style = Type.label)
+                        else Text(t.overview, color = p.text2, style = Type.small, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    if (t.id > 0) Text("In library", color = p.text2, style = Type.small)
+                    Icon(if (owned) Icons.check else Icons.plus, null, tint = if (owned) p.goodInk else p.orangeInk)
                 }
             }
         }
     }
-    picked?.let { f -> AddTitle(m, kind, f, { picked = null }) { picked = null; read.again() } }
 }
 
+private fun Title.facts() = listOf(if (year > 0) "$year" else "", network.ifEmpty { studio }, if (runtime > 0) "$runtime min" else "")
+    .filter { it.isNotEmpty() }.joinToString(" · ")
+
 @Composable
-fun AddTitle(m: DuckModel, kind: Kind, f: Found, close: () -> Unit, added: () -> Unit) {
+private fun LookupPoster(t: Title, kind: Kind) {
+    val url = t.remotePoster.replace("/t/p/original/", "/t/p/w342/")
+    if (url.startsWith("https://")) Poster(url, null, url, kind.tile, Modifier.size(60.dp, 90.dp))
+    else Tile(kind.tile, 60.dp, 90.dp)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AddTitle(m: DuckModel, f: Found) {
     val p = LocalPalette.current
-    val (oldProfile, oldFolder) = remember { m.remembered(kind) }
-    val read = load(kind) { m.api(kind)?.let { Triple(it.profiles(), it.folders(), it.labels()) } }
-    var profile by remember { mutableIntStateOf(oldProfile) }
-    var folder by remember { mutableStateOf(oldFolder) }
-    var search by remember { mutableStateOf(true) }
-    var more by remember { mutableStateOf(Extras(kind.monitoring.first().first)) }
-    var open by remember { mutableStateOf(false) }
-    Sheet(close) {
-        SheetTitle("Add ${f.title.title}")
-        val got = read.value
-        if (got == null) { Waiting(read, "Reading the choices"); return@Sheet }
-        val (profiles, folders, labels) = got
-        Text("Quality", Modifier.padding(start = 6.dp, top = 6.dp, bottom = 4.dp), p.text, style = Type.section)
-        profiles.forEach { q -> Choice(q.name, q.id == profile) { profile = q.id } }
-        Text("Folder", Modifier.padding(start = 6.dp, top = 14.dp, bottom = 4.dp), p.text, style = Type.section)
-        folders.filter { it.accessible }.forEach { d -> Choice(d.path, d.path == folder, "${size(d.freeSpace)} free") { folder = d.path } }
-        Column(Modifier.padding(horizontal = 6.dp)) { Tick("Search for it now", search) { search = it } }
-        if (!open) SheetRow(Icons.more, "More choices") { open = true }
-        else {
-            Picks("Monitor", kind.monitoring, more.monitor) { more = more.copy(monitor = it) }
-            if (kind == Kind.Sonarr) Picks("Numbering", SERIES_TYPES, more.type) { more = more.copy(type = it) } else Picks("Look for it once it is", AVAILABLE, more.available) { more = more.copy(available = it) }
-            if (labels.isNotEmpty()) {
-                Text("Tags", Modifier.padding(start = 6.dp, top = 14.dp, bottom = 8.dp), p.text, style = Type.section)
-                Flow { labels.forEach { l -> Toggle(l.label, l.id in more.tags) { more = more.copy(tags = if (l.id in more.tags) more.tags - l.id else more.tags + l.id) } } }
+    val kind = f.kind
+    val read = load(kind) {
+        m.api(kind)?.let { api ->
+            coroutineScope {
+                val profiles = async { api.profiles().filter { it.id > 0 } }
+                val folders = async { api.folders().filter { it.accessible && it.path.isNotBlank() } }
+                val tags = api.labels()
+                Triple(profiles.await(), folders.await(), tags)
             }
-            if (kind == Kind.Sonarr) Column(Modifier.padding(horizontal = 6.dp)) { Tick("A folder for each season", more.seasonFolder) { more = more.copy(seasonFolder = it) } }
         }
+    }
+    ModalBottomSheet({ m.select(null) }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        val choices = read.value
+        if (choices == null) { Waiting(read, "Reading ${kind.label} settings"); return@ModalBottomSheet }
+        val (profiles, folders, labels) = choices
+        val (oldProfile, oldFolder) = remember { m.remembered(kind) }
+        var profile by rememberSaveable { mutableIntStateOf(if (oldProfile > 0) oldProfile else profiles.singleOrNull()?.id ?: 0) }
+        var folder by rememberSaveable { mutableStateOf(oldFolder.ifEmpty { folders.singleOrNull()?.path.orEmpty() }) }
+        var search by rememberSaveable { mutableStateOf(true) }
+        var monitor by rememberSaveable { mutableStateOf(kind.monitoring.first().first) }
+        var type by rememberSaveable { mutableStateOf(f.title.seriesType.takeIf { t -> SERIES_TYPES.any { it.first == t } } ?: "standard") }
+        var seasonFolder by rememberSaveable { mutableStateOf(true) }
+        var available by rememberSaveable { mutableStateOf("released") }
+        var tags by rememberSaveable { mutableStateOf(listOf<Int>()) }
+        var advanced by rememberSaveable { mutableStateOf(false) }
+        val missing = when {
+            profiles.isEmpty() -> "Create a quality profile in ${kind.label}, then try again."
+            folders.isEmpty() -> "No accessible root folder. Check folders and permissions in ${kind.label}."
+            else -> null
+        }
+        val owned = m.libraryId(f)
         val ready = profiles.any { it.id == profile } && folders.any { it.path == folder }
-        Pill(if (ready) "Add" else "Choose a quality and a folder", Modifier.fillMaxWidth().padding(top = 12.dp), main = true, enabled = ready && !m.busy) {
-            m.remember(kind, profile, folder)
-            close()
-            m.act(kind, "Added ${f.title.title}", after = { added(); m.readLibrary(kind, again = true) }) { addTitle(f, profile, folder, search, more) }
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
+            Row(Modifier.padding(horizontal = 6.dp), Arrangement.spacedBy(14.dp), Alignment.CenterVertically) {
+                val preview = (m.stack.lastOrNull() as? Place.Preview)?.pick
+                if (preview != null && preview.poster.isNotEmpty()) {
+                    Poster(preview.poster, null, preview.poster, kind.tile, Modifier.size(60.dp, 90.dp))
+                } else LookupPoster(f.title, kind)
+                Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
+                    Text(f.title.title, Modifier.semantics { heading() }, p.text, style = Type.heading)
+                    Text(f.title.facts(), color = p.text2, style = Type.small)
+                }
+                Mark(kind, 36.dp)
+            }
+            if (owned != null) Text("Already in your library", Modifier.padding(12.dp), p.goodInk, style = Type.title)
+            else if (missing != null) Waiting(Loaded(null, missing, read.again), "")
+            else if (!m.submitting) {
+                Picks("Quality profile", profiles.map { "${it.id}" to it.name }, "$profile") { profile = it.toInt() }
+                Text("Root folder", Modifier.padding(start = 6.dp, top = 16.dp), p.text, style = Type.section)
+                folders.forEach { d -> Choice(d.path, d.path == folder, "${size(d.freeSpace)} free") { folder = d.path } }
+                HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                if (advanced) {
+                    Picks("Monitor", kind.monitoring, monitor) { monitor = it }
+                    if (kind == Kind.Sonarr) {
+                        Picks("Numbering", SERIES_TYPES, type) { type = it }
+                        Tick("A folder for each season", seasonFolder) { seasonFolder = it }
+                    } else Picks("Minimum availability", AVAILABLE, available) { available = it }
+                    if (labels.isNotEmpty()) {
+                        Text("Tags", Modifier.padding(start = 6.dp, top = 14.dp, bottom = 8.dp), p.text, style = Type.section)
+                        Flow { labels.forEach { l -> Toggle(l.label, l.id in tags) { tags = if (l.id in tags) tags - l.id else tags + l.id } } }
+                    }
+                    SheetRow(Icons.tune, "Fewer options") { advanced = false }
+                } else {
+                    SheetRow(Icons.eye, "Monitor", kind.monitoring.first { it.first == monitor }.second) { advanced = true }
+                    val setting = if (kind == Kind.Sonarr) SERIES_TYPES.first { it.first == type } else AVAILABLE.first { it.first == available }
+                    SheetRow(Icons.tune, "More options", setting.second + if (tags.isEmpty()) "" else " · ${tags.size} selected") { advanced = true }
+                }
+                Tick(if (kind == Kind.Sonarr) "Search for missing episodes now" else "Search for this movie now", search) { search = it }
+            }
+        }
+        Column(Modifier.padding(18.dp, 12.dp, 18.dp, 20.dp), Arrangement.spacedBy(10.dp)) {
+            m.addProblem?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, p.badInk, style = Type.body) }
+            if (owned != null) Pill("Open in library", Modifier.fillMaxWidth(), main = true) { m.select(null); m.open(Place.OfTitle(kind, owned)) }
+            else if (missing == null) {
+                val label = when {
+                    m.submitting -> "Adding to ${kind.label}…"
+                    profiles.none { it.id == profile } -> "Choose a quality profile"
+                    !ready -> "Choose a root folder"
+                    else -> "Add to ${kind.label}"
+                }
+                Pill(label, Modifier.fillMaxWidth(), main = true, enabled = ready && !m.submitting) {
+                    m.add(f, profile, folder, search, Extras(monitor, type, seasonFolder, available, tags.intersect(labels.map { it.id }.toSet())))
+                }
+            }
         }
     }
 }

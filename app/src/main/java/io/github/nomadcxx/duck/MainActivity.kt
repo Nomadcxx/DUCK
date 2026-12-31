@@ -34,11 +34,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private var leftAt = 0L
-    override fun onStop() { super.onStop(); leftAt = android.os.SystemClock.elapsedRealtime(); Widget.refresh(this) }
+    override fun onStop() { super.onStop(); leftAt = android.os.SystemClock.elapsedRealtime(); refreshWidgets(this) }
     override fun onStart() {
         super.onStart()
         // A minute away is allowed, so fetching a link from another app does not ask again.
         if (model.lock && leftAt > 0 && android.os.SystemClock.elapsedRealtime() - leftAt > 60_000) model.locked = true
+        syncAlertSchedule(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -47,6 +48,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun receive(intent: Intent) {
+        if (intent.action == Intent.ACTION_VIEW && intent.scheme.equals("duck", ignoreCase = true)) {
+            val dest = parseDeepLink(intent.dataString)
+            if (dest != null) model.pendingLink = PendingLink(dest)
+            else model.notice = Notice("DUCK does not recognise that link.")
+            return
+        }
         if (intent.scheme in setOf("magnet", "http", "https")) { model.incoming = Incoming(link = intent.dataString.orEmpty()); return }
         val files = when (intent.action) {
             Intent.ACTION_VIEW -> listOfNotNull(intent.data)

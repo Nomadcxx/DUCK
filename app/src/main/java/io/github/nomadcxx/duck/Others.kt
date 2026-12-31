@@ -37,6 +37,7 @@ data class Torrent(
     val done get() = progress >= 1.0
     val tagged get() = tags.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
     val broken get() = state == "error" || state == "missingFiles"
+    val seeding get() = done && !stopped && !broken
 }
 
 fun Torrent.says(): String = when {
@@ -52,6 +53,31 @@ fun Torrent.says(): String = when {
     else -> "Downloading ${(progress * 100).toInt()}%"
 }
 fun Torrent.track() = if (done) Track(1, 0f) else Track(0, progress.toFloat(), broken)
+
+fun filterTorrents(all: List<Torrent>, filter: String, group: String, query: String, order: String): List<Torrent> {
+    val terms = query.trim().split(' ').filter { it.isNotEmpty() }
+    return all.filter { t -> terms.all { t.name.contains(it, true) } }
+        .filter {
+            (group.isEmpty() || it.category == group || group in it.tagged) && when (filter) {
+                "Downloading" -> !it.done && !it.stopped && !it.broken
+                "Seeding" -> it.seeding
+                "Finished" -> it.done && !it.broken
+                "Paused" -> it.stopped && !it.broken
+                "Broken" -> it.broken
+                else -> true
+            }
+        }
+        .let { list ->
+            when (order) {
+                "Name" -> list.sortedBy { it.name.lowercase() }
+                "Largest" -> list.sortedByDescending { it.size }
+                "Progress" -> list.sortedBy { it.progress }
+                "Ratio" -> list.sortedByDescending { it.ratio }
+                "Speed" -> list.sortedByDescending { it.dlspeed + it.upspeed }
+                else -> list
+            }
+        }
+}
 
 suspend fun Api.version(): String = text("app/version")
 suspend fun Api.torrents(filter: String = "all"): List<Torrent> = get("torrents/info?filter=$filter&sort=added_on&reverse=true")

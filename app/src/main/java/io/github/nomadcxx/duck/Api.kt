@@ -76,6 +76,11 @@ class Api(connection: Connection, val kind: Kind = Kind.NZBduck) {
     // For changes, which can wait on an indexer. OkHttp resends a request by itself when a kept-open connection turns out dead, so these get a
     // fresh connection and no second try.
     private val once = http.newBuilder().readTimeout(90, TimeUnit.SECONDS).retryOnConnectionFailure(false).connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+        // OkHttp also retries a 503 with Retry-After: 0, even with connection retries disabled.
+        .addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.code == 503) response.newBuilder().removeHeader("Retry-After").build() else response
+        }
         .eventListener(object : EventListener() { override fun requestHeadersStart(call: Call) { call.request().tag(Sent::class.java)?.started = true } }).build()
     private val routing = Mutex()
     private val signingIn = Mutex()
@@ -116,10 +121,10 @@ class Api(connection: Connection, val kind: Kind = Kind.NZBduck) {
     }
 
     /** Changes something. Never repeated by itself: a lost reply may still have been acted on. */
-    suspend fun change(method: String, path: String, body: JsonObject? = null) {
+    suspend fun change(method: String, path: String, body: JsonObject? = null): String {
         val payload = body?.toString()?.toRequestBody("application/json".toMediaType())
             ?: if (method == "DELETE") null else "{}".toRequestBody("application/json".toMediaType())
-        write(method, path, payload)
+        return write(method, path, payload)
     }
 
     suspend fun form(path: String, vararg fields: Pair<String, String>) =
