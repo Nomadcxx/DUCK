@@ -76,7 +76,7 @@ fun Library(m: DuckModel, kinds: List<Kind>, selected: String, choose: (String) 
                     OutlinedTextField(words, { words = it }, Modifier.weight(1f), placeholder = { Text("Filter ${all.size} ${kind.many.lowercase()}") }, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
                     Square(Icons.tune, "Sort") { sorting = true }
                 }
-                Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(), Arrangement.spacedBy(8.dp)) { (listOf("All", "Missing", "Complete") + (if (kind == Kind.Sonarr) listOf("Running", "Ended") else emptyList()) + "Not monitored").forEach { f -> Chip(f, f == filter) { filter = f } } }
+                Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(), Arrangement.spacedBy(8.dp)) { (listOf("All", "Missing", "Complete") + (if (kind == Kind.Sonarr) listOf("Running", "Ended") else emptyList()) + "Not monitored").forEach { f -> Chip(f, f == filter, slim = true) { filter = f } } }
             }
         }
         items(shown, { it.id }) { t ->
@@ -137,14 +137,7 @@ private fun Coming(m: DuckModel, available: List<Kind>) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         warnings.forEachIndexed { idx, w ->
             item("warn:$idx") {
-                Row(
-                    Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.goldBg).padding(14.dp, 10.dp),
-                    Arrangement.spacedBy(10.dp),
-                    Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.warn, null, Modifier.size(18.dp), p.gold)
-                    Text(w, Modifier.weight(1f), p.onGold, style = Type.small)
-                }
+                Warn(w)
             }
         }
         if (days.isEmpty()) item("empty") { Empty("Nothing coming up", "No releases in this view for the next four weeks.") }
@@ -194,7 +187,7 @@ fun TitlePage(m: DuckModel, kind: Kind, id: Long) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Cover(m, Place.OfTitle(kind, id), kind.tile, 104.dp, 156.dp)
                 Column {
-                    Text(t.title, color = p.text, style = Type.heading)
+                    Text(t.title, Modifier.semantics { heading() }, p.text, style = Type.heading)
                     Text(listOf(if (t.year > 0) "${t.year}" else "", t.network.ifEmpty { t.studio }, if (t.runtime > 0) "${t.runtime} min" else "").filter { it.isNotEmpty() }.joinToString(", "), Modifier.padding(top = 4.dp), p.text2, style = Type.body)
                     Text(t.says(kind), Modifier.padding(top = 8.dp), if (t.wanting(kind)) p.badText else p.text, style = Type.title)
                     val file = listOf(t.movieFile?.quality?.quality?.name.orEmpty(), t.statistics.sizeOnDisk.let { if (it > 0) size(it) else "" }).filter { it.isNotEmpty() }
@@ -282,7 +275,7 @@ fun TitlePage(m: DuckModel, kind: Kind, id: Long) {
 @Composable
 fun ReleasesPage(m: DuckModel, hunt: Hunt) {
     val p = LocalPalette.current
-    val read = load(hunt) { m.api(hunt.kind)?.releases(hunt) }
+    val read = load(hunt, slow = true) { m.api(hunt.kind)?.releases(hunt) }
     var order by rememberSaveable { mutableStateOf(ReleaseOrder.Best) }
     var picked by remember { mutableStateOf<Release?>(null) }
     PageTop(m, hunt.label)
@@ -292,7 +285,7 @@ fun ReleasesPage(m: DuckModel, hunt: Hunt) {
     var words by rememberSaveable { mutableStateOf("") }
     var fit by rememberSaveable { mutableStateOf(false) }
     val torrents = all.any { it.protocol == "torrent" }
-    Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) { ReleaseOrder.entries.filter { it != ReleaseOrder.Seeders || torrents }.forEach { o -> Chip(o.label, o == order) { order = o } } }
+    Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) { ReleaseOrder.entries.filter { it != ReleaseOrder.Seeders || torrents }.forEach { o -> Chip(o.label, o == order, slim = true) { order = o } } }
     Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
         OutlinedTextField(words, { words = it }, Modifier.weight(1f), placeholder = { Text(if (all.size == 1) "Filter 1 release" else "Filter ${all.size} releases") }, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
         Toggle("Only good", fit) { fit = !fit }
@@ -338,7 +331,7 @@ fun FindPage(m: DuckModel, place: Place.Find) {
     val p = LocalPalette.current
     val kind = place.kind
     val asked = place.asked
-    val read = load(kind, asked) { if (asked.isEmpty()) emptyList() else m.api(kind)?.find(asked) }
+    val read = load(kind, asked, slow = true) { if (asked.isEmpty()) emptyList() else m.api(kind)?.find(asked) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     fun ask() {
         val query = place.words.trim()

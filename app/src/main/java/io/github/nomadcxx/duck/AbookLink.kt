@@ -80,10 +80,13 @@ enum class AbookBoard(val label: String, val slug: String) {
 data class AbookEntry(
     val id: String,
     val title: String,
+    val cleanTitle: String = "",
     val author: String = "",
     val narrator: String = "",
     val format: String = "",
     val duration: String = "",
+    val year: Int = 0,
+    val series: String = "",
     val sizeBytes: Long = 0,
     val description: String = "",
     val coverUrl: String = "",
@@ -92,7 +95,10 @@ data class AbookEntry(
     val boardName: String = "",
     val publishedAt: Instant? = null,
     val detailed: Boolean = false,
-)
+) {
+    /** Clean book title for card UI and cover lookup; falls back to the thread subject. */
+    val displayTitle get() = cleanTitle.ifEmpty { title }
+}
 
 data class AbookPage(val items: List<AbookEntry>, val nextBefore: String? = null)
 
@@ -119,7 +125,16 @@ private const val ABOOK_API_LIMIT = 2L shl 20
 @Serializable private data class AbookErrEnv(val error: AbookErrBody? = null)
 @Serializable private data class AbookErrBody(val code: String = "")
 @Serializable private data class AbookBoardDto(val slug: String = "", val name: String = "")
-@Serializable private data class AbookBookDto(val title: String? = null, val author: String? = null, val narrator: String? = null, val format: String? = null)
+@Serializable private data class AbookBookDto(
+    val title: String? = null,
+    val author: String? = null,
+    val narrator: String? = null,
+    val format: String? = null,
+    val duration: String? = null,
+    val year: JsonPrimitive? = null,
+    val series: String? = null,
+    val seriesNumber: JsonPrimitive? = null,
+)
 @Serializable private data class AbookDetailsDto(val narrator: String? = null, val format: String? = null, val duration: String? = null, val sizeBytes: Long? = null, val description: String? = null, val coverUrl: String? = null)
 @Serializable private data class AbookItemDto(val id: String = "", val url: String = "", val subject: String = "", val createdAt: String? = null, val board: AbookBoardDto? = null, val book: AbookBookDto = AbookBookDto(), val details: AbookDetailsDto? = null)
 @Serializable private data class AbookBooksDto(val items: List<AbookItemDto> = emptyList(), val nextBefore: String? = null)
@@ -194,6 +209,19 @@ class AbookClient(
         if (!unlock) throw Refused(403, "abook.link key can search but cannot unlock; make a \"Look up and unlock\" key.")
     }
 
+    /** Reads one page (up to 50 items) of latest releases across all boards. */
+    suspend fun latestAll(before: String = ""): AbookPage {
+        val q = buildString {
+            append("books?limit=50")
+            if (before.isNotBlank()) append("&before=").append(urlEncode(before.trim()))
+        }
+        val resp = getJson<AbookBooksDto>(q)
+        return AbookPage(
+            items = mapItems(resp.items, null),
+            nextBefore = resp.nextBefore?.trim()?.ifEmpty { null },
+        )
+    }
+
     /** Reads one page (up to 50 items) of latest releases from a board. */
     suspend fun latest(board: AbookBoard, before: String = ""): AbookPage {
         val q = buildString {
@@ -229,13 +257,17 @@ class AbookClient(
         val id = entry.id
         val detail = item.details
         val board = AbookBoard.fromSlug(item.board?.slug) ?: entry.board
+        val seriesLabel = formatSeries(item.book.series, item.book.seriesNumber)
         return entry.copy(
             id = id,
             title = cleanText(item.subject, 300).ifEmpty { entry.title },
+            cleanTitle = cleanText(item.book.title.orEmpty(), 240).ifEmpty { entry.cleanTitle },
             author = cleanText(item.book.author.orEmpty(), 200).ifEmpty { entry.author },
             narrator = cleanText(detail?.narrator.orEmpty(), 200).ifEmpty { cleanText(item.book.narrator.orEmpty(), 200) }.ifEmpty { entry.narrator },
             format = cleanText(detail?.format.orEmpty().uppercase(), 50).ifEmpty { cleanText(item.book.format.orEmpty().uppercase(), 50) }.ifEmpty { entry.format },
-            duration = cleanText(detail?.duration.orEmpty(), 80).ifEmpty { entry.duration },
+            duration = cleanText(detail?.duration.orEmpty(), 80).ifEmpty { cleanText(item.book.duration.orEmpty(), 80) }.ifEmpty { entry.duration },
+            year = item.book.year?.contentOrNull?.toIntOrNull()?.takeIf { it in 1800..2100 } ?: entry.year,
+            series = seriesLabel.ifEmpty { entry.series },
             sizeBytes = detail?.sizeBytes?.takeIf { it > 0 } ?: entry.sizeBytes,
             description = cleanText(detail?.description.orEmpty(), 8000).ifEmpty { entry.description },
             coverUrl = safeCoverUrl(detail?.coverUrl.orEmpty()).ifEmpty { entry.coverUrl },
@@ -320,15 +352,26 @@ class AbookClient(
             AbookEntry(
                 id = item.id,
                 title = title,
+                cleanTitle = cleanText(item.book.title.orEmpty(), 240),
                 author = cleanText(item.book.author.orEmpty(), 200),
                 narrator = cleanText(item.book.narrator.orEmpty(), 200),
                 format = cleanText(item.book.format.orEmpty().uppercase(), 50),
+                duration = cleanText(item.book.duration.orEmpty(), 80),
+                year = item.book.year?.contentOrNull?.toIntOrNull()?.takeIf { it in 1800..2100 } ?: 0,
+                series = formatSeries(item.book.series, item.book.seriesNumber),
                 sourceUrl = safeSourceUrl(item.url, item.id),
                 board = board,
                 boardName = cleanText(item.board?.name.orEmpty(), 80).ifEmpty { board?.label.orEmpty() },
                 publishedAt = parseIsoInstant(item.createdAt),
             )
         }
+    }
+
+    private fun formatSeries(series: String?, num: JsonPrimitive?): String {
+        val name = cleanText(series.orEmpty(), 120)
+        if (name.isEmpty()) return ""
+        val n = cleanText(num?.contentOrNull.orEmpty(), 20)
+        return if (n.isNotEmpty()) "$name #$n" else name
     }
 
     private fun safeSourceUrl(raw: String, id: String): String {

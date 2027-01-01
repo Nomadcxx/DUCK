@@ -26,9 +26,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
@@ -40,7 +43,7 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 
 @Composable
-fun Services(m: DuckModel, onEdit: (Kind) -> Unit, onTorrents: () -> Unit, show: (Over) -> Unit) {
+fun Services(m: DuckModel, onEdit: (Kind) -> Unit, show: (Over) -> Unit) {
     val p = LocalPalette.current
     val context = LocalContext.current
     var allowed by remember { mutableStateOf(notificationsAllowed(context)) }
@@ -58,10 +61,11 @@ fun Services(m: DuckModel, onEdit: (Kind) -> Unit, onTorrents: () -> Unit, show:
     Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp, 8.dp), Arrangement.spacedBy(10.dp)) {
         Kind.entries.forEach { k ->
             val link = m.links[k]
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp), Arrangement.spacedBy(10.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp, 14.dp), Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.heightIn(min = 48.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Lockup(k, Modifier.weight(1f), 40.dp)
                     if (link == null) Pill("Connect", main = true) { onEdit(k) }
+                    else TextButton({ onEdit(k) }, Modifier.heightIn(min = 48.dp)) { Text("Change", color = p.orangeInk) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (link != null) Box(Modifier.size(10.dp).clip(CircleShape).background(if (link.route != null) p.library else if (link.problem != null) p.bad else p.text2))
@@ -77,16 +81,13 @@ fun Services(m: DuckModel, onEdit: (Kind) -> Unit, onTorrents: () -> Unit, show:
                     )
                 }
                 m.arr[k]?.health?.filter { it.type != "ok" }?.take(3)?.forEach { Text(it.message, color = p.text2, style = Type.small) }
-                if (link != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (k == Kind.QBittorrent) Pill("Torrents", Modifier.weight(1f), onClick = onTorrents)
-                    if (k == Kind.Plex2Jellyfin) Pill("Open", Modifier.weight(1f)) { m.open(Place.Plex) }
-                    Pill("Change", Modifier.weight(1f)) { onEdit(k) }
-                    Pill("Disconnect") { show(Over.Forget(k)) }
-                }
+                if (link != null && k == Kind.Plex2Jellyfin) Pill("Open", Modifier.fillMaxWidth()) { m.open(Place.Plex) }
             }
         }
+        Group("Discover")
         TmdbCard(m)
         AbookCard(m)
+        Group("App")
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(12.dp, 4.dp, 12.dp, 18.dp)) {
             Picks("Theme", listOf("system" to "Like the phone", "dark" to "Dark", "light" to "Light"), m.theme) { m.useTheme(it) }
             Spacer(Modifier.height(10.dp))
@@ -105,6 +106,9 @@ fun Services(m: DuckModel, onEdit: (Kind) -> Unit, onTorrents: () -> Unit, show:
         }
     }
 }
+
+@Composable
+private fun Group(name: String) = Text(name, Modifier.padding(start = 4.dp, top = 12.dp).semantics { heading() }, LocalPalette.current.text, style = Type.section)
 
 /** Asks for a fingerprint, a face or the phone's own lock. */
 fun unlock(context: android.content.Context, why: String, done: () -> Unit) {
@@ -361,7 +365,6 @@ fun TorrentSheet(m: DuckModel, hash: String, close: () -> Unit, show: (Over) -> 
         if (!t.done) SheetRow(Icons.top, "Move to top") { run("Moved ${t.title} to the top") { torrent("topPrio", t) } }
         SheetRow(Icons.tag, "Category", t.category.ifEmpty { "None" }) { show(Over.TorrentCategory(t)) }
         SheetRow(Icons.flag, "Tags", t.tagged.joinToString().ifEmpty { "None" }) { show(Over.TorrentTags(t)) }
-        SheetRow(Icons.list, "Files, trackers and peers") { close(); m.open(Place.OfTorrent(hash)) }
         if (!t.done) SheetRow(Icons.play, if (t.forced) "Stop forcing it" else "Force start") { run(if (t.forced) "${t.title} waits its turn again" else "Forced ${t.title}") { torrent("setForceStart", t, "value" to "${!t.forced}") } }
         SheetRow(Icons.tune, "Speed limits", if (t.limit > 0) "${size(t.limit)}/s" else if (t.upLimit > 0) "Upload only" else "None") { show(Over.TorrentLimit(t)) }
         if (!t.done) SheetRow(Icons.list, if (t.inOrder) "Download in any order" else "Download in order") { run(if (t.inOrder) "${t.title} downloads in any order" else "${t.title} downloads from start to end") { torrent("toggleSequentialDownload", t) } }
@@ -451,6 +454,8 @@ fun DropStuck(kind: Kind, i: ArrQueueItem, close: () -> Unit, go: (Boolean, Bool
 }
 
 /** First-class Torrents workspace used in the Torrents tab and standalone TorrentsPage. */
+private val TORRENT_FILTERS = listOf("All", "Downloading", "Seeding", "Finished", "Paused", "Broken")
+
 @Composable
 fun TorrentsView(m: DuckModel, show: (Over) -> Unit, embedded: Boolean = false, active: Boolean = true) {
     val p = LocalPalette.current
@@ -496,22 +501,21 @@ fun TorrentsView(m: DuckModel, show: (Over) -> Unit, embedded: Boolean = false, 
     val running = all.filter { !it.stopped && !it.done && !it.broken }
     val paused = all.filter { it.stopped && !it.done && !it.broken }
 
-    if (embedded) {
-        val (number, unit) = (if (dlSpeed == 0L) "0 MiB" else size(dlSpeed)).split(" ").let { (it[0].toDoubleOrNull()?.let { n -> if (n >= 10) "${n.toInt()}" else it[0] } ?: it[0]) to it[1] }
+    // Out of reach, an old speed would look like a current one.
+    if (embedded && m.links[Kind.QBittorrent]?.problem == null) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text(number, color = p.text, style = Type.speed)
-                    Text("$unit/s", Modifier.padding(start = 4.dp, bottom = 5.dp), p.text2, style = Type.title)
-                }
+                Speed(dlSpeed)
                 Text(
                     buildList {
                         add("Up ${size(ulSpeed)}/s")
                         if (activeCount > 0) add("$activeCount downloading")
-                        if (seedingCount > 0) add("$seedingCount seeding")
-                        if (activeCount == 0 && seedingCount == 0) add("${all.size} total")
+                        else if (seedingCount > 0) add("$seedingCount seeding")
+                        else add("${all.size} total")
                     }.joinToString(" · "),
                     color = p.text2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = Type.small,
                 )
             }
@@ -534,36 +538,48 @@ fun TorrentsView(m: DuckModel, show: (Over) -> Unit, embedded: Boolean = false, 
         }
     }
 
-    Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(16.dp, 2.dp), Arrangement.spacedBy(8.dp)) {
-        listOf("All", "Downloading", "Seeding", "Finished", "Paused", "Broken").forEach { f -> Chip(f, f == filter, slim = true) { filter = f } }
-    }
-    if (groups.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 0.dp, 16.dp, 6.dp), Arrangement.spacedBy(8.dp)) {
-        groups.forEach { g -> Toggle(g, g == activeGroup) { group = if (g == activeGroup) "" else g } }
-    }
     if (chosen.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(16.dp, 2.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
         Text("${chosen.size} picked", Modifier.weight(1f), p.text, style = Type.title)
         Square(Icons.play, "Resume them") { picked = emptySet(); m.act(Kind.QBittorrent, "Resumed ${count(chosen.size)}") { torrents("start", chosen) } }
         Square(Icons.pause, "Pause them") { picked = emptySet(); m.act(Kind.QBittorrent, "Paused ${count(chosen.size)}") { torrents("stop", chosen) } }
         Square(Icons.bin, "Delete them") { dropping = true }
         Square(Icons.cross, "Stop picking", plain = true) { picked = emptySet() }
-    } else Row(Modifier.fillMaxWidth().padding(16.dp, 0.dp, 16.dp, 6.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-        OutlinedTextField(words, { words = it }, Modifier.weight(1f), placeholder = { Text(if (all.size == 1) "Filter 1 torrent" else "Filter ${all.size} torrents") }, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
-        Square(Icons.tune, "Sort") { sorting = true }
     }
     if (dropping) AskWithTick("Delete ${count(chosen.size)}?", "They leave qBittorrent. The downloaded files stay unless you choose to delete them.", "Delete the files too", { if (it) "Delete with files" else "Delete" }, { dropping = false }) { files -> picked = emptySet(); m.act(Kind.QBittorrent, "Deleted ${count(chosen.size)}") { torrents("delete", chosen, "deleteFiles" to "$files") } }
     if (sorting) Sheet({ sorting = false }) { SheetTitle("Sort by"); listOf("Newest", "Name", "Largest", "Progress", "Ratio", "Speed").forEach { o -> Choice(o, o == order) { order = o; sorting = false } } }
     val shown = filterTorrents(all, filter, activeGroup, words, order)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+        // These scroll away with the list, so it gets the screen.
+        item("filters") {
+            Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(16.dp, 2.dp), Arrangement.spacedBy(8.dp)) {
+                TORRENT_FILTERS.forEach { f ->
+                    val n = if (f == "All") 0 else filterTorrents(all, f, "", "", order).size
+                    // An empty choice only takes room, unless it is the one that is on.
+                    if (f == "All" || n > 0 || f == filter) Chip(if (n > 0) "$f $n" else f, f == filter, slim = true) { filter = f }
+                }
+            }
+        }
+        if (groups.isNotEmpty()) item("groups") {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
+                groups.forEach { g -> Chip(g, g == activeGroup, slim = true, role = Role.Checkbox) { group = if (g == activeGroup) "" else g } }
+            }
+        }
+        item("find") {
+            Row(Modifier.fillMaxWidth().padding(16.dp, 2.dp, 16.dp, 8.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                OutlinedTextField(words, { words = it }, Modifier.weight(1f), placeholder = { Text(if (all.size == 1) "Filter 1 torrent" else "Filter ${all.size} torrents") }, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
+                Square(Icons.tune, "Sort") { sorting = true }
+            }
+        }
         if (embedded) {
             itemsIndexed(keptTorrents, { _, k -> "tk" + k.id }) { _, k -> Attention(Icons.retry, k.parcel.title, k.why.ifEmpty { "Kept on the phone until qBittorrent answers." }, "Open", quiet = true) { show(Over.OfKept(k.id)) } }
-            itemsIndexed(all.filter { it.broken }, { _, t -> "tb" + t.hash }) { _, t -> Attention(Icons.warn, "${t.title} stopped", t.says() + " in qBittorrent.", "Open", quiet = true) { show(Over.OfTorrent(t.hash)) } }
+            itemsIndexed(all.filter { it.broken }, { _, t -> "tb" + t.hash }) { _, t -> Attention(Icons.warn, "${t.title} stopped", t.says() + " in qBittorrent.", "Open", quiet = true) { m.open(Place.OfTorrent(t.hash)) } }
             itemsIndexed(stuckTorrents, { _, s -> "ts${s.first}${s.second.id}" }) { _, (k, s) -> Attention(Icons.warn, "${ReleaseName.parse(s.title).title} is stuck", "${k.label} could not import it.", "See why") { show(Over.Stuck(k, s)) } }
         }
         itemsIndexed(shown, { _, t -> t.hash }) { n, t ->
-            GroupedRow(n, shown.size) {
+            GroupedRow(n, shown.size, Modifier.animateItem()) {
                 Box(Modifier.background(if (t.hash in picked) p.tint else androidx.compose.ui.graphics.Color.Transparent)) {
                     TorrentRow(m, t, { picked = picked + t.hash }) {
-                        if (picked.isEmpty()) show(Over.OfTorrent(t.hash))
+                        if (picked.isEmpty()) m.open(Place.OfTorrent(t.hash))
                         else picked = if (t.hash in picked) picked - t.hash else picked + t.hash
                     }
                 }

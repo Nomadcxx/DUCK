@@ -50,17 +50,42 @@ import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import kotlinx.coroutines.launch
 
-/** Three steps: download, unpack, library. The words beside it always say the same thing. */
+/** Three steps: download, unpack, library. A torrent has only the first. The words beside it always say the same thing. */
 @Composable
 fun TrackBar(t: Track, modifier: Modifier = Modifier) {
     val p = LocalPalette.current
     Row(modifier.fillMaxWidth().padding(top = 8.dp, bottom = 5.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        listOf(p.download to 3f, p.unpack to 1f, p.library to 1f).forEachIndexed { i, (color, weight) ->
+        (if (t.single) listOf(p.download to 1f) else listOf(p.download to 3f, p.unpack to 1f, p.library to 1f)).forEachIndexed { i, (color, weight) ->
             val part by animateFloatAsState(if (i < t.step) 1f else if (i == t.step) t.fraction else 0f, label = "step")
             Box(Modifier.weight(weight).height(6.dp).clip(RoundedCornerShape(9.dp)).background(p.top)) {
                 Box(Modifier.fillMaxHeight().fillMaxWidth(part).clip(RoundedCornerShape(9.dp)).background(if (t.failed && i == t.step) p.bad else color))
             }
         }
+    }
+}
+
+/** A speed in large figures. */
+@Composable
+fun Speed(bytes: Long) {
+    val p = LocalPalette.current
+    val (number, unit) = (if (bytes == 0L) "0 MiB" else size(bytes)).split(" ")
+    Row(verticalAlignment = Alignment.Bottom) {
+        // Tenths only matter while it is slow.
+        Text(number.toDoubleOrNull()?.takeIf { it >= 10 }?.let { "${it.toInt()}" } ?: number, color = p.text, style = Type.speed)
+        Text("$unit/s", Modifier.padding(start = 4.dp, bottom = 5.dp), p.text2, style = Type.title)
+    }
+}
+
+/** One line that needs reading, over a list that is otherwise fine. */
+@Composable
+fun Warn(text: String) {
+    val p = LocalPalette.current
+    Row(
+        Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.goldBg).padding(14.dp, 10.dp),
+        Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
+    ) {
+        Icon(Icons.warn, null, Modifier.size(18.dp), p.gold)
+        Text(text, Modifier.weight(1f), p.onGold, style = Type.small)
     }
 }
 
@@ -124,11 +149,11 @@ fun ItemRow(name: String, category: String, track: Track, left: String, right: S
 
 /** A rounded surface holding rows; [index] of [count] decides which corners are round. */
 @Composable
-fun GroupedRow(index: Int, count: Int, content: @Composable ColumnScope.() -> Unit) {
+fun GroupedRow(index: Int, count: Int, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     val p = LocalPalette.current
     val top = if (index == 0) 24.dp else 0.dp
     val bottom = if (index == count - 1) 24.dp else 0.dp
-    Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(top, top, bottom, bottom)).background(p.low)) {
+    Column(modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(top, top, bottom, bottom)).background(p.low)) {
         if (index > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
         content()
     }
@@ -138,7 +163,7 @@ fun GroupedRow(index: Int, count: Int, content: @Composable ColumnScope.() -> Un
 fun Section(title: String, detail: String = "") {
     val p = LocalPalette.current
     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 8.dp), Arrangement.SpaceBetween, Alignment.Bottom) {
-        Text(title, color = p.text, style = Type.section)
+        Text(title, Modifier.semantics { heading() }, p.text, style = Type.section)
         Text(detail, color = p.text2, style = Type.small)
     }
 }
@@ -204,10 +229,10 @@ fun Chip(
         else -> 16.dp
     }
     val textStyle = if (slim) Type.label.copy(fontSize = 13.sp, lineHeight = 17.sp) else Type.label
-    val interactive = if (role == Role.RadioButton) {
-        Modifier.selectable(on, role = Role.RadioButton, onClick = pick)
-    } else {
-        Modifier.clickable(role = role, onClick = pick)
+    val interactive = when (role) {
+        Role.RadioButton -> Modifier.selectable(on, role = role, onClick = pick)
+        Role.Checkbox -> Modifier.toggleable(on, role = role) { pick() }
+        else -> Modifier.clickable(role = role, onClick = pick)
     }
     Box(
         modifier
@@ -243,7 +268,7 @@ fun Flow(content: @Composable () -> Unit) = FlowRow(Modifier.fillMaxWidth(), Arr
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Picks(title: String, choices: List<Pair<String, String>>, on: String, pick: (String) -> Unit) {
-    Text(title, Modifier.padding(start = 6.dp, top = 14.dp, bottom = 8.dp), LocalPalette.current.text, style = Type.section)
+    Text(title, Modifier.padding(start = 6.dp, top = 14.dp, bottom = 8.dp).semantics { heading() }, LocalPalette.current.text, style = Type.section)
     FlowRow(Modifier.fillMaxWidth().selectableGroup(), Arrangement.spacedBy(8.dp), Arrangement.spacedBy(8.dp)) { choices.forEach { (value, text) -> Chip(text, value == on) { pick(value) } } }
 }
 
@@ -308,7 +333,7 @@ fun Behind(url: String, key: Map<String, String>?, name: String, content: @Compo
             ImageRequest.Builder(context).data(url).memoryCacheKey(name).diskCacheKey(name).apply { if (key != null) httpHeaders(NetworkHeaders.Builder().apply { key.forEach { (n, v) -> set(n, v) } }.build()) }.build()
         }
         AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to p.bg.copy(alpha = .5f), .3f to p.bg.copy(alpha = .78f), 1f to p.bg)))
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to p.bg.copy(alpha = .68f), .3f to p.bg.copy(alpha = .82f), 1f to p.bg)))
     }
     Column(Modifier.fillMaxSize(), content = content)
 }
@@ -325,14 +350,33 @@ fun Pull(read: suspend () -> Unit, content: @Composable BoxScope.() -> Unit) {
 /** Something read when a page opens. */
 class Loaded<T>(val value: T?, val problem: String?, val again: () -> Unit)
 
+/** What a page has read, kept while another page is open over it, so going back shows it at once. */
+class PageMemory {
+    val id = next++
+    private val slots = HashMap<Any, Pair<List<Any?>, Any>>()
+    /** What was kept in [slot], if it was read for the same [keys]. */
+    fun get(slot: Any, keys: List<Any?> = emptyList()) = slots[slot]?.takeIf { it.first == keys }?.second
+    fun put(slot: Any, value: Any, keys: List<Any?> = emptyList()) { slots[slot] = keys to value }
+    // Starts at the clock, so an id never matches one Android saved before the app was closed.
+    private companion object { var next = System.currentTimeMillis() }
+}
+val LocalPageMemory = staticCompositionLocalOf<PageMemory?> { null }
+
+/** Reads something for a page. Coming back to the page shows what it had and reads it again, unless it is [slow] to get. */
 @Composable
-fun <T : Any> load(vararg keys: Any?, block: suspend () -> T?): Loaded<T> {
+fun <T : Any> load(vararg keys: Any?, slow: Boolean = false, block: suspend () -> T?): Loaded<T> {
+    val memory = LocalPageMemory.current
+    val slot = currentCompositeKeyHashCode
     var round by remember { mutableIntStateOf(0) }
-    var value by remember(*keys) { mutableStateOf<T?>(null) }
+    @Suppress("UNCHECKED_CAST")
+    var value by remember(*keys) { mutableStateOf(memory?.get(slot, keys.toList()) as T?) }
     var problem by remember(*keys) { mutableStateOf<String?>(null) }
+    var readRound by remember(*keys) { mutableIntStateOf(round) }
     LaunchedEffect(*keys, round) {
+        if (slow && value != null && readRound == round) return@LaunchedEffect
+        readRound = round
         problem = null
-        problem = attempt { value = block() }
+        problem = attempt { value = block()?.also { memory?.put(slot, it, keys.toList()) } }
     }
     return Loaded(value, problem) { round++ }
 }

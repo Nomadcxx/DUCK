@@ -2,6 +2,7 @@ package io.github.nomadcxx.duck
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.core.content.edit
@@ -9,10 +10,14 @@ import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+
+/** Whether the key itself is gone. Only then may it be replaced, because that makes everything sealed with it unreadable. */
+internal fun lostForGood(e: GeneralSecurityException) = e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException
 
 /** Keeps the connection on the phone, with the API key encrypted by a key that never leaves it. */
 class Store(context: Context) {
@@ -40,8 +45,14 @@ class Store(context: Context) {
         putString(name(kind, "headers"), if (c.headers.isEmpty()) "" else seal(json.encodeToString(c.headers)))
     }
 
-    fun clear(kind: Kind) = prefs.edit {
-        for (f in listOf("home", "away", "user", "key", "headers", "profile", "folder")) remove(name(kind, f))
+    fun clear(kind: Kind) {
+        prefs.edit { for (f in listOf("home", "away", "user", "key", "headers")) remove(name(kind, f)) }
+        forgetDetails(kind)
+    }
+
+    /** What only makes sense for one server: its profile and folder, alerts already given and the local archive. */
+    fun forgetDetails(kind: Kind) = prefs.edit {
+        remove("${kind.name}_profile"); remove("${kind.name}_folder")
         remove("alert_seen_${kind.name}")
         if (kind == Kind.NZBduck) remove("archived_history")
     }
@@ -113,12 +124,9 @@ class Store(context: Context) {
         return try {
             encryptWith(secret(), bytes)
         } catch (e: GeneralSecurityException) {
-            // If the keystore alias was permanently invalidated, recreate it once.
-            val fresh = resetSecret()
-            encryptWith(fresh, bytes)
-        } catch (e: ProviderException) {
-            val fresh = resetSecret()
-            encryptWith(fresh, bytes)
+            encryptWith(if (lostForGood(e)) resetSecret() else reloadSecret(), bytes)
+        } catch (_: ProviderException) {
+            encryptWith(reloadSecret(), bytes)
         }
     }
 
@@ -152,6 +160,9 @@ class Store(context: Context) {
                 key
             }
         }
+
+        /** Reads the same key again. The keystore can fail for a moment, and everything saved still needs this key. */
+        fun reloadSecret(): SecretKey = synchronized(keyLock) { cachedKey = null; secret() }
 
         fun resetSecret(): SecretKey = synchronized(keyLock) {
             cachedKey = null

@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -14,6 +15,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -59,16 +61,16 @@ private fun HomeFilterBar(kind: Kind?, books: Boolean, hasBooks: Boolean, choose
     if (scroll) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).then(base), Arrangement.spacedBy(8.dp)) {
             listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
-                HomeFilterPill(name, !books && k == kind) { choose(k) }
+                Chip(name, !books && k == kind, slim = true) { choose(k) }
             }
-            if (hasBooks) HomeFilterPill("Books", books, onPick = chooseBooks)
+            if (hasBooks) Chip("Books", books, slim = true, pick = chooseBooks)
         }
     } else {
         Row(Modifier.fillMaxWidth().then(base), Arrangement.spacedBy(8.dp)) {
             listOf(null to "For you", Kind.Radarr to "Movies", Kind.Sonarr to "Shows").forEach { (k, name) ->
-                HomeFilterPill(name, !books && k == kind, Modifier.weight(1f)) { choose(k) }
+                Chip(name, !books && k == kind, Modifier.weight(1f), tight = true, slim = true) { choose(k) }
             }
-            if (hasBooks) HomeFilterPill("Books", books, Modifier.weight(1f), onPick = chooseBooks)
+            if (hasBooks) Chip("Books", books, Modifier.weight(1f), tight = true, slim = true, pick = chooseBooks)
         }
     }
 }
@@ -163,31 +165,6 @@ fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> U
 private val WIDE = 112.dp
 
 @Composable
-private fun HomeFilterPill(text: String, on: Boolean, modifier: Modifier = Modifier, onPick: () -> Unit) {
-    val p = LocalPalette.current
-    Box(
-        modifier
-            .heightIn(min = 48.dp)
-            .selectable(on, role = Role.RadioButton, onClick = onPick)
-            .padding(vertical = 6.dp)
-            .heightIn(min = 36.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(if (on) p.tint else p.high)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        Alignment.Center,
-    ) {
-        Text(
-            text,
-            color = if (on) p.onTint else p.text2,
-            style = Type.label.copy(fontSize = 13.sp, lineHeight = 17.sp),
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
 private fun HomeHealthSection(m: DuckModel, open: () -> Unit) {
     val issues = m.arr.toSortedMap().flatMap { (k, a) -> a.health.filter { it.type != "ok" }.map { k.label to it.message } }
     if (issues.isEmpty()) return
@@ -279,10 +256,17 @@ private fun Status(m: DuckModel, open: (Tab) -> Unit) {
 }
 
 @Composable
-private fun <T> Strip(list: List<T>, key: ((T) -> Any)? = null, card: @Composable (T) -> Unit) =
-    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+private fun <T> Strip(list: List<T>, key: ((T) -> Any)? = null, card: @Composable (T) -> Unit) {
+    val state = rememberLazyListState()
+    // Each service answers in its own time. Without this, an earlier card that comes late lands out of sight on the left.
+    var moved by rememberSaveable { mutableStateOf(false) }
+    val dragged by state.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(dragged) { if (dragged) moved = true }
+    LaunchedEffect(list.firstOrNull()?.let { key?.invoke(it) }) { if (!moved) state.scrollToItem(0) }
+    LazyRow(state = state, contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (key != null) items(list, key = key) { card(it) } else items(list) { card(it) }
     }
+}
 
 @Composable
 private fun Card(title: String, detail: String, open: () -> Unit, width: Dp = WIDE, art: @Composable () -> Unit) {
@@ -308,12 +292,17 @@ private fun shortDay(d: LocalDate): String = when (d) {
     else -> d.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, Locale.UK)
 }
 
+/** How far a list had been read. */
+private class Browsed(val picks: List<Pick>, val next: Int)
+
 /** One whole list. TMDB's go on for as long as there is more. */
 @Composable
 fun BrowsePage(m: DuckModel, place: Place.Browse) {
     val first = remember { m.home.shelves.find { it.name == place.name && it.path == place.path }?.picks.orEmpty() }
-    var picks by remember { mutableStateOf(if (place.path.isEmpty()) first else emptyList()) }
-    var next by remember { mutableIntStateOf(if (place.path.isEmpty()) 0 else 1) }
+    val memory = LocalPageMemory.current
+    val before = remember { memory?.get("browse") as? Browsed }
+    var picks by remember { mutableStateOf(before?.picks ?: if (place.path.isEmpty()) first else emptyList()) }
+    var next by remember { mutableIntStateOf(before?.next ?: if (place.path.isEmpty()) 0 else 1) }
     var problem by remember { mutableStateOf<String?>(null) }
     var round by remember { mutableIntStateOf(0) }
     val grid = rememberLazyGridState()
@@ -326,6 +315,7 @@ fun BrowsePage(m: DuckModel, place: Place.Browse) {
             // Popularity moves while paging, so a title can come twice.
             picks = (picks + more).distinctBy { it.tmdb }
             next = if (goesOn) next + 1 else 0
+            memory?.put("browse", Browsed(picks, next))
         }
     }
     PageTop(m, place.name)

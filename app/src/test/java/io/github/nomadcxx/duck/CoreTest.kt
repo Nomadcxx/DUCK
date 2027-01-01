@@ -16,6 +16,7 @@ class CoreTest {
         assertEquals("Sintel|S02E07|2160p", name("Sintel.S02E07.The.Dragons.Keeper.2160p.WEB-DL-DEMO"))
         assertEquals("Sintel|S02E07E08|1080p", name("Sintel.S02E07E08.1080p.WEB"))
         assertEquals("Sintel|S02|1080p", name("Sintel S02 1080p"))
+        assertEquals("A Writer · A Book #6|2026|", name("A Writer · A Book #6 · 2026"))
         assertEquals("Big Buck Bunny|2026|2160p", name("Big.Buck.Bunny.2026.2160p.UHD.nzb"))
         assertEquals("Bunny 2049|2017|1080p", name("Bunny.2049.2017.1080p.BluRay"))
         assertEquals("1984|1984|720p", name("1984.1984.720p"))
@@ -161,6 +162,73 @@ class CoreTest {
             repeat(s.requestCount) { if (s.takeRequest().url.encodedPath.endsWith("auth/login")) logins++ }
             assertEquals(1, logins)
         }
+    }
+
+    @Test fun waitsOutABlockedLoginInsteadOfGivingUp() = runBlocking {
+        var blocked = true
+        var logins = 0
+        MockWebServer().apply {
+            dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest) = when {
+                    request.url.encodedPath.endsWith("auth/login") -> { logins++; if (blocked) MockResponse(code = 429) else MockResponse(headers = okhttp3.Headers.headersOf("Set-Cookie", "SID=a; path=/")) }
+                    request.url.encodedPath.endsWith("transfer/info") && request.headers["Cookie"] == null -> MockResponse(code = 403)
+                    else -> ok("v5.1.0")
+                }
+            }
+            start()
+        }.use { s ->
+            val api = Api(Connection(s.url("/").toString(), "", "pw", "me"), Kind.QBittorrent, loginPause = 300_000_000L)
+            // Not a 401, which would ask the person for a new password.
+            repeat(3) { assertEquals(429, (runCatching { api.text("transfer/info") }.exceptionOrNull() as Refused).code) }
+            assertEquals(1, logins)
+            blocked = false
+            Thread.sleep(350)
+            assertEquals("v5.1.0", api.text("transfer/info"))
+            assertEquals(2, logins)
+        }
+    }
+
+    @Test fun onlyALostKeyIsReplaced() {
+        assertTrue(lostForGood(java.security.UnrecoverableKeyException()))
+        assertFalse(lostForGood(java.security.InvalidKeyException("busy")))
+        assertFalse(lostForGood(java.security.GeneralSecurityException("busy")))
+    }
+
+    @Test fun knowsWhenAnEditedConnectionIsTheSameServer() {
+        val old = Connection("192.168.1.10:8989", "https://tv.example.com", "k")
+        assertTrue(old.sameServer(old.copy(key = "new")))
+        assertTrue(old.sameServer(Connection("192.168.1.10:8989/", "", "k")))
+        assertTrue(old.sameServer(Connection("192.168.1.99:8989", "https://tv.example.com", "k")))
+        assertFalse(old.sameServer(Connection("192.168.1.99:8989", "", "k")))
+        assertFalse(Connection("a:1", "", "k").sameServer(Connection("b:1", "", "k")))
+    }
+
+    @Test fun aPageRemembersOnlyWhatItReadForTheSameThing() {
+        val page = PageMemory()
+        page.put(7, "shows", listOf(Kind.Sonarr, 1L))
+        assertEquals("shows", page.get(7, listOf(Kind.Sonarr, 1L)))
+        assertNull(page.get(7, listOf(Kind.Sonarr, 2L)))
+        assertNull(page.get(8, listOf(Kind.Sonarr, 1L)))
+        assertNotEquals(page.id, PageMemory().id)
+    }
+
+    @Test fun aSilentTrackerHasNoCounts() {
+        assertEquals("Working, 41 seeding, 0 downloading", Tracker(status = 2, seeds = 41).says())
+        assertEquals("Connection refused", Tracker(status = 4, msg = "Connection refused", seeds = -1, leeches = -1).says())
+        assertEquals("Not working", Tracker(status = 4, msg = "<none>", seeds = -1, leeches = -1).says())
+    }
+
+    @Test fun aFinishedTorrentLooksFinished() {
+        assertEquals(Track(0, 1f, single = true), Torrent("a", state = "stalledUP", progress = 1.0).track())
+        assertEquals(Track(0, .4f, true, single = true), Torrent("a", state = "error", progress = .4).track())
+    }
+
+    @Test fun aFailedLinkIsNotCountedAsNoneOfNone() = runBlocking {
+        val s = server(ok("v5.1.0"), ok("""{"success_count":1,"failure_count":1,"pending_count":0}"""))
+        val api = Api(Connection(s.url("/").toString(), "", "", ""), Kind.QBittorrent)
+        val said = attempt { api.addTorrent("magnet:?xt=urn:btih:x", emptyList(), "", "", emptySet(), false) }
+        assertEquals("qBittorrent did not add that. It may already have it.", said)
+        s.close()
     }
 
     @Test fun changesOnlyTheSeasonAskedFor() = runBlocking {

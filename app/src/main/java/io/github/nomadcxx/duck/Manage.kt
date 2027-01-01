@@ -30,6 +30,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,7 +70,7 @@ private fun Limit(title: String, now: Long, set: (Long) -> Unit) {
         listOf(0L, 1 * MB, 5 * MB, 10 * MB, 25 * MB, 50 * MB).forEach { v -> Chip(if (v == 0L) "No limit" else "${v / MB} MiB/s", v == now) { open = false; set(v) } }
         Chip("Other", false, role = Role.Button) { asking = true }
     }
-    if (asking) Ask(title, "MiB a second", "Set", "", close = { asking = false }) { speedFrom(it)?.let { v -> open = false; set(v) } }
+    if (asking) Ask(title, "MiB a second", "Set", "", keyboard = KeyboardType.Decimal, close = { asking = false }) { speedFrom(it)?.let { v -> open = false; set(v) } }
 }
 
 @Composable
@@ -175,10 +176,14 @@ fun TorrentLimits(m: DuckModel, t: Torrent, close: () -> Unit) = Sheet(close) {
 
 suspend fun Api.torrents(action: String, list: List<Torrent>, vararg more: Pair<String, String>) { form("torrents/$action", "hashes" to list.joinToString("|") { it.hash }, *more) }
 
-private fun Tracker.says() = when (status) { 0 -> "Turned off"; 1 -> "Not contacted yet"; 2 -> "Working"; 3 -> "Contacting it"; else -> msg.ifEmpty { "Not working" } }
+/** How a tracker is doing. qBittorrent counts -1 for what the tracker never told it, and can send "<none>" as the reason. */
+internal fun Tracker.says() = listOfNotNull(
+    when (status) { 0 -> "Turned off"; 1 -> "Not contacted yet"; 2 -> "Working"; 3 -> "Contacting it"; else -> msg.takeUnless { it.isBlank() || it == "<none>" } ?: "Not working" },
+    "$seeds seeding".takeIf { seeds >= 0 }, "$leeches downloading".takeIf { leeches >= 0 },
+).joinToString()
 
 @Composable
-fun TorrentPage(m: DuckModel, hash: String) {
+fun TorrentPage(m: DuckModel, hash: String, show: (Over) -> Unit) {
     val p = LocalPalette.current
     val api = m.api(Kind.QBittorrent)
     val owner = LocalLifecycleOwner.current
@@ -200,7 +205,7 @@ fun TorrentPage(m: DuckModel, hash: String) {
     val peers = load(hash, tick, part) { if (part == "Peers") api?.get<Peers>("sync/torrentPeers?hash=$hash")?.peers?.values?.sortedByDescending { it.down + it.up } else null }
     // Stops asking once it is gone, or qBittorrent is out of reach, until told to try again.
     LaunchedEffect(read.problem) { gone = read.problem != null }
-    PageTop(m, "", Kind.QBittorrent)
+    PageTop(m, "Torrent", Kind.QBittorrent) { if (read.value != null && read.problem == null) Square(Icons.more, "Controls", plain = true, size = 40.dp) { show(Over.OfTorrent(hash)) } }
     val t = held(read.value); val f = held(files.value); val tr = held(trackers.value); val pe = held(peers.value)
     if (t == null || read.problem != null) { Waiting(read, "Reading the torrent"); return }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -211,6 +216,10 @@ fun TorrentPage(m: DuckModel, hash: String) {
                 TrackBar(t.track())
                 Text("${t.says()}. ${size(t.size)}, ${t.seeds} seeding, ratio ${"%.2f".format(t.ratio)}.", color = if (t.broken) p.badText else p.text2, style = Type.body)
                 Text("In ${t.folder}", Modifier.padding(top = 4.dp), p.text2, style = Type.small)
+                val resume = t.stopped || t.broken
+                Pill(if (t.broken) "Try again" else if (resume) "Resume" else "Pause", Modifier.padding(top = 12.dp), main = resume, enabled = !m.busy) {
+                    m.act(Kind.QBittorrent, if (t.broken) "Trying ${t.title} again" else if (resume) null else "Paused ${t.title}") { torrent(if (resume) "start" else "stop", t) }
+                }
             }
             Row(Modifier.padding(16.dp, 8.dp).selectableGroup(), Arrangement.spacedBy(8.dp)) { listOf("Files", "Trackers", "Peers").forEach { x -> Chip(x, x == part, Modifier.weight(1f)) { part = x } } }
         }
@@ -239,7 +248,7 @@ fun TorrentPage(m: DuckModel, hash: String) {
                 itemsIndexed(tr, { idx, x -> "tr:$idx:${x.url}" }) { n, x -> GroupedRow(n, tr.size) { Column(Modifier.padding(16.dp, 12.dp)) {
                     // The rest of the address can hold the owner's private key.
                     Text(x.url.substringAfter("://").substringBefore('/').substringBefore(':'), color = p.text, style = Type.title)
-                    Text("${x.says()}, ${x.seeds} seeding, ${x.leeches} downloading", color = if (x.status == 4) p.badText else p.text2, style = Type.small)
+                    Text(x.says(), color = if (x.status == 4) p.badText else p.text2, style = Type.small)
                 } } }
                 item { Column(Modifier.padding(16.dp, 10.dp)) { if (tr.isEmpty()) Text("This torrent has no trackers. It finds others by itself.", Modifier.padding(6.dp), p.text2, style = Type.body) else Pill("Ask the trackers again", Modifier.fillMaxWidth()) { m.act(Kind.QBittorrent, "Asking the trackers") { torrent("reannounce", t) } } } }
             }
@@ -585,14 +594,7 @@ fun Month(m: DuckModel, kinds: List<Kind>) {
         }
         warnings.forEachIndexed { idx, w ->
             item("mwarn:$idx") {
-                Row(
-                    Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.goldBg).padding(14.dp, 10.dp),
-                    Arrangement.spacedBy(10.dp),
-                    Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.warn, null, Modifier.size(18.dp), p.gold)
-                    Text(w, Modifier.weight(1f), p.onGold, style = Type.small)
-                }
+                Warn(w)
             }
         }
         if (days == null) item { Waiting(read, "Reading the calendar") }

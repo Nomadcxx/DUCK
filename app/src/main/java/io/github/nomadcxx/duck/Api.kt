@@ -54,7 +54,7 @@ enum class Kind(val label: String, val root: String, val port: Int, val sessions
 }
 
 /** One service at its home or away address. */
-class Api internal constructor(connection: Connection, val kind: Kind = Kind.NZBduck, requireHttpsAway: Boolean = true) {
+class Api internal constructor(connection: Connection, val kind: Kind = Kind.NZBduck, requireHttpsAway: Boolean = true, /** How long to wait after a service blocked logins, in nanoseconds. */ private val loginPause: Long = TimeUnit.MINUTES.toNanos(15)) {
     constructor(connection: Connection, kind: Kind = Kind.NZBduck) : this(connection, kind, requireHttpsAway = true)
     private val key = connection.key
     private val user = connection.user
@@ -104,6 +104,8 @@ class Api internal constructor(connection: Connection, val kind: Kind = Kind.NZB
 
     @Volatile private var current: Place? = null
     @Volatile private var loginRefused = false
+    /** When a service that blocked logins for a while may be asked again, in nanoTime. */
+    @Volatile private var blockedUntil: Long? = null
     val route: Route? get() = current?.route
 
     /** Stable host tag for scoping local caches per server instance. */
@@ -196,16 +198,20 @@ class Api internal constructor(connection: Connection, val kind: Kind = Kind.NZB
     /** One wrong password stops further tries: these services lock an address out after a few. */
     private suspend fun signIn(place: Place) {
         if (loginRefused) throw Refused(401, "${kind.label} did not accept the login.")
+        blockedUntil?.let { if (System.nanoTime() - it < 0) throw blocked() else blockedUntil = null }
         val payload = if (kind == Kind.QBittorrent) FormBody.Builder().add("username", user).add("password", key).build()
         else body("password" to key).toString().toRequestBody("application/json".toMediaType())
         val r = send(once, place, "POST", "auth/login", payload, useCookie = false)
         // Older qBittorrent versions answer 200 "Fails." to a wrong password.
         if (r.code == 401 || r.code == 403 || r.text == "Fails.") { loginRefused = true; throw Refused(401, "${kind.label} did not accept the login.") }
-        if (r.code == 429) { loginRefused = true; throw Refused(401, "${kind.label} has blocked logins for now, after too many wrong passwords.") }
+        if (r.code == 429) { blockedUntil = System.nanoTime() + loginPause; throw blocked() }
         if (r.code !in 200..299) throw Refused(r.code, explain(r.code, r.text))
         place.cookie = r.cookies.joinToString("; ") { it.substringBefore(';') }.ifEmpty { null }
         place.cookieVersion++
     }
+
+    // Not a 401: the saved password can still be right, so the person is not asked for a new one.
+    private fun blocked() = Refused(429, "${kind.label} has blocked logins for now, after too many wrong passwords. DUCK tries again later.")
 
     /** Finds an address where the service answers, home first. No key or password is sent while looking. */
     private suspend fun place(): Place {

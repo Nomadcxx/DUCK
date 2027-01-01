@@ -52,7 +52,7 @@ fun Torrent.says(): String = when {
     state == "stalledDL" -> "No one is sending, ${(progress * 100).toInt()}%"
     else -> "Downloading ${(progress * 100).toInt()}%"
 }
-fun Torrent.track() = if (done) Track(1, 0f) else Track(0, progress.toFloat(), broken)
+fun Torrent.track() = Track(0, if (done) 1f else progress.toFloat(), broken, single = true)
 
 fun filterTorrents(all: List<Torrent>, filter: String, group: String, query: String, order: String): List<Torrent> {
     val terms = query.trim().split(' ').filter { it.isNotEmpty() }
@@ -100,7 +100,7 @@ suspend fun Api.addTorrent(link: String, files: List<Taken>, name: String, categ
     fun number(field: String) = Regex("\"$field\":(\\d+)").find(said)?.groupValues?.get(1)?.toInt()
     // qBittorrent can answer 200 and still not have added it.
     if (said == "Fails." || number("success_count") == 0 && number("pending_count") == 0) throw Refused(400, "qBittorrent did not add that. It may already have it.")
-    number("failure_count")?.let { if (it > 0) throw Refused(400, "$it of ${files.size} torrents were not added. qBittorrent may already have them.") }
+    number("failure_count")?.let { if (it > 0) throw Refused(400, if (files.size > 1) "$it of ${files.size} torrents were not added. qBittorrent may already have them." else "qBittorrent did not add that. It may already have it.") }
 }
 
 @Serializable

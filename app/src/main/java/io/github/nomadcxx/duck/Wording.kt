@@ -7,7 +7,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /** How far an item is: download, unpack, library. */
-data class Track(val step: Int, val fraction: Float, val failed: Boolean = false)
+data class Track(val step: Int, val fraction: Float, val failed: Boolean = false, /** One bar, for a download with nothing to unpack. */ val single: Boolean = false)
 
 fun QueueItem.track(): Track = when (state) {
     // NZBduck reports no percentage after the download, so these mark the step, not a measurement.

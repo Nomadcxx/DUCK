@@ -24,7 +24,7 @@ data class ReleaseName(val title: String, val detail: String, val quality: Strin
         }
 
         private fun clean(s: String) =
-            (if (' ' in s.trim()) s else s.replace('.', ' ')).replace('_', ' ').replace(Regex("""\s+"""), " ").trim(' ', '-', '(', '[')
+            (if (' ' in s.trim()) s else s.replace('.', ' ')).replace('_', ' ').replace(Regex("""\s+"""), " ").trim(' ', '-', '(', '[', '·')
     }
 }
 

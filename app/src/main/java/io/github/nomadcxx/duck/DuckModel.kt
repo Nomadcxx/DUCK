@@ -16,7 +16,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -68,6 +70,9 @@ sealed interface Place {
     data object Torrents : Place
     data object Plex : Place
     data class Audiobook(val entry: AbookEntry) : Place
+    data class AbookBoardBrowse(val board: AbookBoard?) : Place
+    data class AbookTrendingBrowse(val title: String, val topRated: Boolean = false) : Place
+    data class AbookPreview(val book: TrendingBook) : Place
 }
 
 /** How one connected service is doing. */
@@ -186,11 +191,29 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     private var nzbResolver: NzbResolver? = store.abook?.takeIf { it.configured }?.let { makeResolver(it) }
     val abookReady get() = abook?.configured == true && abookClient != null
 
+    private val abookArtClient = AudiobookArtClient(cacheFile = File(app.cacheDir, "abook_art_v2.json"))
+    val abookArt = mutableStateMapOf<String, AbookArt>()
+    private var artDiskLoaded = false
+    private val artSemaphore = Semaphore(6)
+    private val artInFlight = mutableSetOf<String>()
+
     val abookBoards = mutableStateMapOf<AbookBoard, List<AbookEntry>>()
     val abookCursors = mutableStateMapOf<AbookBoard, String?>()
     val abookDetails = mutableStateMapOf<String, AbookEntry>()
     val abookGrabs = mutableStateMapOf<String, AbookGrabState>()
     private val abookUnlocks = mutableMapOf<String, AbookUnlock>()
+
+    var abookLatest by mutableStateOf<List<AbookEntry>>(emptyList()); private set
+    var abookLatestCursor by mutableStateOf<String?>(null); private set
+    var abookLatestLoading by mutableStateOf(false); private set
+    var abookLatestLoadingMore by mutableStateOf(false); private set
+    var abookLatestProblem by mutableStateOf<String?>(null); private set
+    var abookTrending by mutableStateOf<List<TrendingBook>>(emptyList()); private set
+    var abookTopRated by mutableStateOf<List<TrendingBook>>(emptyList()); private set
+    var abookChartsLoading by mutableStateOf(false); private set
+    private var booksHomeAt: Long = 0L
+    private var booksHomeJob: Job? = null
+    private var abookLatestMoreJob: Job? = null
 
     var abookBoard by mutableStateOf(AbookBoard.SciFi); private set
     var abookBoardLoading by mutableStateOf(false); private set
@@ -204,11 +227,139 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     private var abookBoardJob: Job? = null
     private var abookSearchJob: Job? = null
 
+    fun artFor(entry: AbookEntry): AbookArt? = abookArt[artCacheKey(entry)]
+    fun coverFor(entry: AbookEntry): String = artFor(entry)?.coverUrl?.ifEmpty { null } ?: entry.coverUrl
+
+    /** Hydrates square covers & Audible ratings in bounded parallel batches without touching abook.link rate limits. */
+    fun hydrateAbookArt(entries: List<AbookEntry>, limit: Int = 24) {
+        if (entries.isEmpty()) return
+        viewModelScope.launch {
+            if (!artDiskLoaded) {
+                artDiskLoaded = true
+                abookArt.putAll(abookArtClient.loadCache())
+            }
+            entries.take(limit).forEach { entry ->
+                val key = artCacheKey(entry)
+                if (key in abookArt || !artInFlight.add(key)) return@forEach
+                launch {
+                    try {
+                        val resolved = artSemaphore.withPermit { abookArtClient.resolve(entry) }
+                        if (resolved != null) abookArt[key] = resolved
+                        else abookArt.putIfAbsent(key, AbookArt(checkedAt = now()))
+                    } catch (_: IOException) {
+                        // Nobody could be asked, so it is looked up again the next time it is shown.
+                    } finally {
+                        artInFlight.remove(key)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Loads the Books discovery dashboard: global latest releases, trending/top-rated charts, and featured board shelves. */
+    fun readBooksHome(again: Boolean = false): Job? {
+        val client = abookClient ?: return null
+        val fresh = !again && booksHomeAt > 0 && now() - booksHomeAt < 3600 && abookLatest.isNotEmpty()
+        if (fresh) {
+            hydrateAbookArt(abookLatest, limit = 30)
+            return null
+        }
+        booksHomeJob?.cancel()
+        abookLatestProblem = null
+        abookLatestLoading = true
+        abookChartsLoading = true
+        var job: Job? = null
+        job = viewModelScope.launch {
+            if (!artDiskLoaded) {
+                artDiskLoaded = true
+                abookArt.putAll(abookArtClient.loadCache())
+            }
+            val chartsJob = launch {
+                try {
+                    val t = launch {
+                        val list = abookArtClient.trending()
+                        if (list.isNotEmpty()) abookTrending = list
+                    }
+                    val r = launch {
+                        val list = abookArtClient.topRated()
+                        if (list.isNotEmpty()) abookTopRated = list
+                    }
+                    t.join(); r.join()
+                } finally {
+                    if (booksHomeJob === job) abookChartsLoading = false
+                }
+            }
+            val feedJob = launch {
+                try {
+                    val err = attempt {
+                        val page = client.latestAll()
+                        if (abookClient !== client) return@attempt
+                        abookLatest = page.items
+                        abookLatestCursor = if (page.items.isEmpty() || page.nextBefore.isNullOrBlank()) null else page.nextBefore
+                        booksHomeAt = now()
+                        hydrateAbookArt(page.items, limit = 30)
+                    }
+                    if (booksHomeJob === job) abookLatestProblem = err
+                    // Gently top up the primary discovery boards only when the global 50 had few items for them.
+                    if (err == null && abookClient === client) {
+                        val featured = listOf(AbookBoard.SciFi, AbookBoard.GeneralFiction, AbookBoard.History, AbookBoard.ActionAdventure)
+                        for (b in featured) {
+                            if (abookClient !== client) break
+                            val already = abookBoards[b]?.size ?: abookLatest.count { it.board == b }
+                            if (already < 5 && abookBoards[b] == null) {
+                                attempt { loadAbookBoard(b, more = false) }
+                            }
+                        }
+                    }
+                } finally {
+                    if (booksHomeJob === job) abookLatestLoading = false
+                }
+            }
+            chartsJob.join(); feedJob.join()
+        }
+        booksHomeJob = job
+        return job
+    }
+
+    fun loadMoreAbookLatest() {
+        val client = abookClient ?: return
+        val cursor = abookLatestCursor.orEmpty()
+        if (abookLatestLoading || abookLatestLoadingMore || cursor.isEmpty()) return
+        abookLatestProblem = null
+        abookLatestLoadingMore = true
+        abookLatestMoreJob?.cancel()
+        var job: Job? = null
+        job = viewModelScope.launch {
+            try {
+                val err = attempt {
+                    val page = client.latestAll(cursor)
+                    if (abookClient !== client) return@attempt
+                    val prev = abookLatest
+                    val merged = (prev + page.items).distinctBy { it.id }
+                    abookLatest = merged
+                    val stalled = page.items.isEmpty() || page.nextBefore.isNullOrBlank() ||
+                        page.nextBefore == cursor || merged.size == prev.size
+                    abookLatestCursor = if (stalled) null else page.nextBefore
+                    hydrateAbookArt(page.items, limit = 24)
+                }
+                if (abookLatestMoreJob === job) abookLatestProblem = err
+            } finally {
+                if (abookLatestMoreJob === job) abookLatestLoadingMore = false
+            }
+        }
+        abookLatestMoreJob = job
+    }
+
     private fun clearAbookCaches() {
+        booksHomeJob?.cancel(); booksHomeJob = null
+        abookLatestMoreJob?.cancel(); abookLatestMoreJob = null
         abookBoardJob?.cancel(); abookBoardJob = null
         abookSearchJob?.cancel(); abookSearchJob = null
         abookBoards.clear(); abookCursors.clear(); abookDetails.clear()
         abookGrabs.clear(); abookUnlocks.clear()
+        abookLatest = emptyList(); abookLatestCursor = null
+        abookLatestLoading = false; abookLatestLoadingMore = false; abookLatestProblem = null
+        booksHomeAt = 0L
         abookBoardLoading = false; abookBoardLoadingMore = false; abookBoardProblem = null
         abookSearchQuery = ""; abookActiveQuery = ""; abookSearchResults = emptyList()
         abookSearching = false; abookSearchProblem = null
@@ -238,7 +389,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         if (existing != null && abookClient != null && nzbResolver != null &&
             existing.copy(category = clean.category) == clean
         ) {
-            store.abook = clean
+            try { store.abook = clean } catch (_: GeneralSecurityException) { return NOT_SEALED } catch (_: ProviderException) { return NOT_SEALED }
             abook = clean
             return null
         }
@@ -254,7 +405,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
             attempt { e.check() }?.let { return it }
             e
         } else null
-        store.abook = clean
+        try { store.abook = clean } catch (_: GeneralSecurityException) { return NOT_SEALED } catch (_: ProviderException) { return NOT_SEALED }
         abook = clean
         abookClient = client
         nzbResolver = NzbResolver(king = king, easy = easy)
@@ -262,14 +413,14 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         return null
     }
 
-    fun selectAbookBoard(board: AbookBoard, force: Boolean = false) {
+    fun selectAbookBoard(board: AbookBoard, force: Boolean = false): Job? {
         abookBoardJob?.cancel()
         abookBoard = board
         abookBoardProblem = null
         abookBoardLoadingMore = false
         if (!force && abookBoards[board] != null) {
             abookBoardLoading = false
-            return
+            return null
         }
         abookBoardLoading = true
         var job: Job? = null
@@ -282,6 +433,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
             }
         }
         abookBoardJob = job
+        return job
     }
 
     fun loadMoreAbookBoard(board: AbookBoard) {
@@ -305,11 +457,11 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         if (query.isBlank() && abookActiveQuery.isNotEmpty()) clearAbookSearch()
     }
 
-    fun runAbookSearch(raw: String = abookSearchQuery) {
+    fun runAbookSearch(raw: String = abookSearchQuery): Job? {
         val clean = raw.trim()
         if (clean.isEmpty()) {
             clearAbookSearch()
-            return
+            return null
         }
         abookSearchJob?.cancel()
         abookSearchQuery = clean
@@ -325,6 +477,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
                     val found = searchAbooks(clean)
                     if (abookSearchJob === job && abookClient === client && abookActiveQuery == clean) {
                         abookSearchResults = found
+                        hydrateAbookArt(found, limit = 30)
                     }
                 }
                 if (abookSearchJob === job) abookSearchProblem = err
@@ -333,6 +486,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
             }
         }
         abookSearchJob = job
+        return job
     }
 
     fun clearAbookSearch() {
@@ -356,6 +510,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         val stalled = page.items.isEmpty() || page.nextBefore.isNullOrBlank() ||
             (more && (page.nextBefore == cursor || merged.size == prev.size))
         abookCursors[board] = if (stalled) null else page.nextBefore
+        hydrateAbookArt(page.items, limit = 24)
         return merged
     }
 
@@ -366,7 +521,19 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         abookDetails[entry.id]?.let { return it }
         val client = abookClient ?: throw Unreachable("Connect abook.link in Services first.")
         val full = client.details(entry)
-        if (abookClient === client) abookDetails[entry.id] = full
+        if (abookClient === client) {
+            abookDetails[entry.id] = full
+            if (full.coverUrl.isNotEmpty()) {
+                abookArtClient.rememberDirectCover(full, full.coverUrl)
+                val key = artCacheKey(full)
+                val cur = abookArt[key]
+                if (cur == null || cur.coverUrl.isEmpty()) {
+                    abookArt[key] = (cur ?: AbookArt()).copy(coverUrl = full.coverUrl, source = cur?.source?.ifEmpty { "abook.link" } ?: "abook.link", checkedAt = now())
+                }
+            } else {
+                hydrateAbookArt(listOf(full), limit = 1)
+            }
+        }
         return full
     }
 
@@ -387,6 +554,11 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
 
         fun update(transform: (AbookGrabState) -> AbookGrabState) {
             abookGrabs[entry.id] = transform(abookGrabs[entry.id] ?: AbookGrabState())
+        }
+
+        // The page shows what went wrong by itself, so only say it when the person has moved on.
+        fun tellIfAway(problem: String) {
+            if ((stack.lastOrNull() as? Place.Audiobook)?.entry?.id != entry.id) notice = Notice("${entry.displayTitle}: $problem")
         }
 
         fun recordStep(step: GrabStep) {
@@ -427,6 +599,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
                     ticks[Kind.NZBduck] = 0
                     viewModelScope.launch { poll(Kind.NZBduck) }
                     update { it.copy(running = false, result = "Sent $jobTitle to NZBduck", problem = null, queuedOffline = false) }
+                    notice = Notice("Sent $jobTitle to NZBduck")
                 } catch (_: NotReached) {
                     // Save unlocked NZB + archive password into encrypted outbox so daily quota is never wasted.
                     val parcel = Parcel(
@@ -459,6 +632,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
                                 queuedOffline = true,
                             )
                         }
+                        notice = Notice("NZBduck did not answer. DUCK keeps $jobTitle and sends it later.")
                     } else {
                         recordStep(GrabStep("send", "NZBduck unreachable and could not save offline", GrabState.Failed))
                         update { it.copy(running = false, problem = "NZBduck did not answer, and the phone could not save the NZB offline.") }
@@ -474,6 +648,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
                         problem = msg,
                     )
                 }
+                tellIfAway(msg)
             } catch (e: Unreachable) {
                 val msg = e.message ?: "Could not reach service."
                 activeStepKey?.let { key -> recordStep(GrabStep(key, msg, GrabState.Failed)) }
@@ -484,6 +659,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
                         problem = msg,
                     )
                 }
+                tellIfAway(msg)
             }
         }
     }
@@ -492,7 +668,8 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     suspend fun useTmdb(key: String?): String? {
         val t = key?.trim()?.let { if (!TMDB_KEY_RE.matches(it)) return "That does not look like a TMDB key."; Tmdb(it) }
         if (t != null) attempt { t.check() }?.let { return it }
-        store.tmdb = key?.trim(); tmdb = t
+        try { store.tmdb = key?.trim() } catch (_: GeneralSecurityException) { return NOT_SEALED } catch (_: ProviderException) { return NOT_SEALED }
+        tmdb = t
         readHome(again = true)
         return null
     }
@@ -512,7 +689,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         val key = item.archiveKey()
         archived = if (on) archived + key else archived - key
         store.archivedHistory = archived
-        notice = Notice(if (on) "Archived ${item.title}" else "Restored ${item.title} to Activity") {
+        notice = Notice(if (on) "Archived ${item.title}" else "Moved ${item.title} back to History") {
             archived = if (on) archived - key else archived + key
             store.archivedHistory = archived
         }
@@ -548,27 +725,37 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
                 Kind.QBittorrent -> candidate.version()
                 Kind.Plex2Jellyfin -> candidate.daemon()
             }
-            forget(kind)
-            store.save(kind, c)
+            replace(kind, c)
             apis[kind] = candidate
             links[kind] = Link(c, candidate.route, readAt = now())
             viewModelScope.launch { poll(kind) }
+            clearWidgetPosterCache(getApplication())
             refreshWidgets(getApplication())
             return null
         } catch (e: AddressProblem) { return e.message
         } catch (e: Refused) { return e.message
         } catch (e: Unreachable) { return e.message
+        } catch (_: GeneralSecurityException) { return NOT_SEALED
+        } catch (_: ProviderException) { return NOT_SEALED
         } catch (_: IllegalArgumentException) { return "The API key has characters that cannot be sent. Copy it again." }
     }
 
+    /**
+     * Saves a changed connection. What waits to be sent always stays, and what DUCK remembers about the service
+     * stays while it is still the same server.
+     */
+    private fun replace(kind: Kind, c: Connection) {
+        val same = links[kind]?.connection?.sameServer(c) == true
+        // Saved first, so a phone that cannot seal the key keeps the old connection.
+        store.save(kind, c)
+        if (!same) store.forgetDetails(kind)
+        drop(kind, keepArchive = same)
+    }
+
+    /** Disconnects, and lets go of everything kept for the service. */
     fun forget(kind: Kind) {
-        store.clear(kind); apis -= kind; links -= kind; ticks -= kind; arr -= kind; library -= kind
-        when (kind) {
-            Kind.NZBduck -> { live = Live(); page = null; categories = emptyList(); archived = emptySet() }
-            Kind.QBittorrent -> torrents = emptyList()
-            Kind.Plex2Jellyfin -> tasks = emptyList()
-            else -> {}
-        }
+        store.clear(kind)
+        drop(kind, keepArchive = false)
         viewModelScope.launch {
             sending.withLock {
                 val gone = kept.filter { it.parcel.kind == kind }
@@ -578,6 +765,17 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         }
         clearWidgetPosterCache(getApplication())
         refreshWidgets(getApplication())
+    }
+
+    /** Clears what was read from a service. */
+    private fun drop(kind: Kind, keepArchive: Boolean) {
+        apis -= kind; links -= kind; ticks -= kind; arr -= kind; library -= kind
+        when (kind) {
+            Kind.NZBduck -> { live = Live(); page = null; categories = emptyList(); if (!keepArchive) archived = emptySet() }
+            Kind.QBittorrent -> torrents = emptyList()
+            Kind.Plex2Jellyfin -> tasks = emptyList()
+            else -> {}
+        }
     }
 
     /** The phone just allowed the home network, so look there again. */
@@ -760,13 +958,22 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun open(place: Place) { if (stack.lastOrNull() != place) stack += place; if (place is Place.Job) openJob(place.id) }
+    /** What each open page had read, beside [stack]. */
+    private val memories = mutableListOf<PageMemory>()
+    val memory get() = memories.lastOrNull()
+    val memoryIds get() = memories.map { it.id }
+
+    fun open(place: Place) {
+        if (stack.lastOrNull() != place) { stack += place; memories += PageMemory() }
+        if (place is Place.Job) openJob(place.id)
+    }
     fun back() {
         val popped = stack.removeLastOrNull()
+        memories.removeLastOrNull()
         val top = stack.lastOrNull()
         if (top is Place.Job) openJob(top.id) else if (popped is Place.Job) page = null
     }
-    fun clearStack() { stack.clear(); page = null }
+    fun clearStack() { stack.clear(); memories.clear(); page = null }
 
     private fun openJob(id: Long) {
         page = Page(id)
@@ -988,20 +1195,23 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
             Triple(clean, AbookClient(clean.endpoint, clean.apiKey), makeResolver(clean))
         }
 
-        b.services.forEach { (k, c) ->
-            forget(k)
-            store.save(k, c)
-            apis[k] = builtApis.getValue(k)
-            links[k] = Link(c)
-            viewModelScope.launch { poll(k) }
-        }
-        if (builtTmdb != null) {
-            store.tmdb = b.tmdb.trim()
-            tmdb = builtTmdb
-        }
+        try {
+            b.services.forEach { (k, c) ->
+                replace(k, c)
+                apis[k] = builtApis.getValue(k)
+                links[k] = Link(c)
+                viewModelScope.launch { poll(k) }
+            }
+            if (builtTmdb != null) {
+                store.tmdb = b.tmdb.trim()
+                tmdb = builtTmdb
+            }
+            if (builtAbook != null) store.abook = builtAbook.first
+        } catch (_: GeneralSecurityException) { notice = Notice(NOT_SEALED); return@launch
+        } catch (_: ProviderException) { notice = Notice(NOT_SEALED); return@launch }
+        clearWidgetPosterCache(getApplication())
         if (builtAbook != null) {
             val (clean, client, resolver) = builtAbook
-            store.abook = clean
             abook = clean
             abookClient = client
             nzbResolver = resolver
@@ -1091,6 +1301,8 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
 }
 
 private const val TMDB = "Lists and pictures from TMDB. DUCK uses the TMDB API but is not endorsed or certified by TMDB. Streaming services from JustWatch."
+
+private const val NOT_SEALED = "The phone could not lock this away safely. Try again in a moment."
 
 /** Runs something and returns why it failed, or null when it worked. */
 suspend fun attempt(block: suspend () -> Unit): String? = try { block(); null } catch (e: Refused) { e.message } catch (e: Unreachable) { e.message }

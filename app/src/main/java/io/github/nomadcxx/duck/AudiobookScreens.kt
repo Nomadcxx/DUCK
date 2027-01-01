@@ -2,11 +2,20 @@ package io.github.nomadcxx.duck
 
 import android.content.Intent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PageSize
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,10 +27,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -33,15 +44,23 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
-import coil3.compose.AsyncImage
-import coil3.request.ImageRequest
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
+import java.util.Locale
+
+private val BOOK_CARD_WIDE = 114.dp
+private val FEATURED_BOARDS = listOf(
+    AbookBoard.SciFi,
+    AbookBoard.GeneralFiction,
+    AbookBoard.History,
+    AbookBoard.ActionAdventure,
+)
 
 /** Services card for configuring abook.link + optional NZBKing / EasyNews accounts. */
 @Composable
@@ -412,83 +431,41 @@ private fun AbookSetupSheet(m: DuckModel, close: () -> Unit) {
     }
 }
 
-/** Audiobooks release board browser and search embedded inside Home → Books. */
+// ---- Home -> Books Discovery Dashboard (matching Home -> Movies & Shows)
+
+/** Audiobooks discovery dashboard with hero carousel, Trending/Audible charts, and cover-art shelves. */
 @Composable
 fun AudiobooksFeed(m: DuckModel) {
     val p = LocalPalette.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val cardWidth = if (m.layout.compact) 90.dp else BOOK_CARD_WIDE
 
-    val board = m.abookBoard
     val query = m.abookSearchQuery
     val activeQuery = m.abookActiveQuery
-    val boardItems = m.abookBoards[board].orEmpty()
-    val canLoadMore = activeQuery.isEmpty() && !m.abookCursors[board].isNullOrEmpty()
-    val shown = if (activeQuery.isNotEmpty()) m.abookSearchResults else boardItems
-    val loading = if (activeQuery.isNotEmpty()) m.abookSearching else m.abookBoardLoading
-    val problem = if (activeQuery.isNotEmpty()) m.abookSearchProblem else m.abookBoardProblem
 
-    LaunchedEffect(m.abook, board) {
-        if (m.abookReady && m.abookActiveQuery.isEmpty() && m.abookBoards[board] == null && !m.abookBoardLoading) {
-            m.selectAbookBoard(board, force = false)
-        }
+    LaunchedEffect(m.abookReady) {
+        if (m.abookReady) m.readBooksHome()
     }
 
-    Pull({
-        if (activeQuery.isNotEmpty()) m.runAbookSearch(activeQuery) else m.selectAbookBoard(board, force = true)
-    }) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-            item("search") {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { m.updateAbookSearchQuery(it) },
-                    placeholder = { Text("Search abook.link audiobooks") },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.search, null, Modifier.size(18.dp), p.text2) },
-                    trailingIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (query.isNotBlank() && query.trim() != activeQuery) {
-                                IconButton({
-                                    keyboard?.hide()
-                                    m.runAbookSearch(query)
-                                }) { Icon(Icons.search, "Search audiobooks", Modifier.size(18.dp), p.orangeInk) }
-                            }
-                            if (query.isNotEmpty() || activeQuery.isNotEmpty()) {
-                                IconButton({
-                                    keyboard?.hide()
-                                    m.clearAbookSearch()
-                                }) { Icon(Icons.cross, "Clear search", Modifier.size(18.dp), p.text2) }
-                            }
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = {
-                        keyboard?.hide()
-                        m.runAbookSearch(query)
-                    }),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                )
-            }
-
-            item("boards") {
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 2.dp),
-                    Arrangement.spacedBy(8.dp),
-                ) {
-                    AbookBoard.entries.forEach { b ->
-                        Chip(b.label, activeQuery.isEmpty() && b == board, slim = true) {
-                            keyboard?.hide()
-                            m.clearAbookSearch()
-                            m.selectAbookBoard(b, force = false)
-                        }
-                    }
+    // Active search switches into a full adaptive square-cover grid (matching Movies/TV search & browse).
+    if (activeQuery.isNotEmpty()) {
+        val results = m.abookSearchResults
+        val loading = m.abookSearching
+        val problem = m.abookSearchProblem
+        Pull({ m.runAbookSearch(activeQuery)?.join() }) {
+            LazyVerticalGrid(
+                GridCells.Adaptive(108.dp),
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                item("search", { GridItemSpan(maxLineSpan) }) {
+                    BooksSearchBar(m, query, activeQuery, keyboard)
                 }
-            }
-
-            if (activeQuery.isNotEmpty()) {
-                item("searchHeader") {
+                item("searchHeader", { GridItemSpan(maxLineSpan) }) {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -499,52 +476,384 @@ fun AudiobooksFeed(m: DuckModel) {
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (!loading) Text("${shown.size}", color = p.text2, style = Type.small)
+                        if (!loading) Text("${results.size}", color = p.text2, style = Type.small)
+                    }
+                }
+                problem?.let { err ->
+                    item("error", { GridItemSpan(maxLineSpan) }) {
+                        BooksErrorBanner(err) { m.runAbookSearch(activeQuery) }
+                    }
+                }
+                if (loading && results.isEmpty()) {
+                    item("loading", { GridItemSpan(maxLineSpan) }) {
+                        Box(Modifier.fillMaxWidth().padding(48.dp), Alignment.Center) {
+                            CircularProgressIndicator(color = p.orange)
+                        }
+                    }
+                } else if (!loading && problem == null && results.isEmpty()) {
+                    item("empty", { GridItemSpan(maxLineSpan) }) {
+                        Empty("No matching audiobooks", "Try a shorter title or author name.")
+                    }
+                } else {
+                    items(results, key = { it.id }) { entry ->
+                        BoxWithConstraints {
+                            BookCoverCard(m, entry, maxWidth, showBoard = true) {
+                                m.open(Place.Audiobook(entry))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val latest = m.abookLatest
+    val trending = m.abookTrending
+    val topRated = m.abookTopRated
+    // Keep hero banner order stable while covers hydrate in parallel so cards never jump.
+    val heroEntries = remember(latest) { latest.take(6) }
+
+    Pull({ m.readBooksHome(again = true)?.join() }) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item("search") {
+                Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    BooksSearchBar(m, query, activeQuery, keyboard)
+                }
+            }
+
+            if (heroEntries.isNotEmpty()) {
+                item("stage") {
+                    Box(Modifier.padding(top = 4.dp, bottom = 6.dp)) {
+                        BookStage(m, heroEntries)
+                    }
+                }
+            } else if (trending.isNotEmpty()) {
+                item("trendingStage") {
+                    Box(Modifier.padding(top = 4.dp, bottom = 6.dp)) {
+                        TrendingBookStage(m, trending.take(6))
                     }
                 }
             }
 
-            problem?.let { err ->
-                item("error") {
-                    Column(
-                        Modifier.padding(16.dp, 8.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.badBg).padding(16.dp)
-                            .semantics { liveRegion = LiveRegionMode.Polite },
-                        Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(err, color = p.badText, style = Type.body)
-                        Pill("Try again") {
-                            if (activeQuery.isNotEmpty()) m.runAbookSearch(activeQuery) else m.selectAbookBoard(board, force = true)
+            item("boards") {
+                Section("Boards")
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                    Arrangement.spacedBy(8.dp),
+                ) {
+                    AbookBoard.entries.forEach { b ->
+                        Chip(b.label, on = false, slim = true, role = Role.Button) {
+                            keyboard?.hide()
+                            m.open(Place.AbookBoardBrowse(b))
                         }
                     }
                 }
             }
 
-            if (loading && shown.isEmpty()) {
+            m.abookLatestProblem?.let { err ->
+                item("error") {
+                    Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        BooksErrorBanner(err) { m.readBooksHome(again = true) }
+                    }
+                }
+            }
+
+            if (trending.isNotEmpty()) {
+                item("trending") {
+                    BookShelfHeader("Trending now") {
+                        m.open(Place.AbookTrendingBrowse("Trending now", topRated = false))
+                    }
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(trending.take(15), key = { it.id }) { book ->
+                            TrendingBookCard(book, cardWidth) { m.open(Place.AbookPreview(book)) }
+                        }
+                    }
+                }
+            }
+
+            if (latest.isNotEmpty()) {
+                item("latest") {
+                    BookShelfHeader("Just dropped") {
+                        m.open(Place.AbookBoardBrowse(null))
+                    }
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(latest.take(15), key = { it.id }) { entry ->
+                            BookCoverCard(m, entry, cardWidth, showBoard = true) {
+                                m.open(Place.Audiobook(entry))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (topRated.isNotEmpty()) {
+                item("topRated") {
+                    BookShelfHeader("Top rated on Audible") {
+                        m.open(Place.AbookTrendingBrowse("Top rated on Audible", topRated = true))
+                    }
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(topRated.take(15), key = { it.id }) { book ->
+                            TrendingBookCard(book, cardWidth) { m.open(Place.AbookPreview(book)) }
+                        }
+                    }
+                }
+            }
+
+            FEATURED_BOARDS.forEach { board ->
+                val boardItems = m.abookBoards[board]?.ifEmpty { null } ?: latest.filter { it.board == board }
+                if (boardItems.isNotEmpty()) {
+                    item("board:${board.name}") {
+                        LaunchedEffect(boardItems.size) { m.hydrateAbookArt(boardItems, limit = 15) }
+                        BookShelfHeader(board.label) {
+                            m.open(Place.AbookBoardBrowse(board))
+                        }
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            items(boardItems.take(15), key = { it.id }) { entry ->
+                                BookCoverCard(m, entry, cardWidth, showBoard = false) {
+                                    m.open(Place.Audiobook(entry))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ((m.abookLatestLoading || m.abookChartsLoading) && latest.isEmpty() && trending.isEmpty()) {
                 item("loading") {
                     Box(Modifier.fillMaxWidth().padding(48.dp), Alignment.Center) {
                         CircularProgressIndicator(color = p.orange)
                     }
                 }
-            } else if (!loading && problem == null && shown.isEmpty()) {
-                item("empty") {
-                    Empty(
-                        if (activeQuery.isNotEmpty()) "No matching audiobooks" else "No releases in ${board.label}",
-                        if (activeQuery.isNotEmpty()) "Try a shorter title or author name." else "Pull down to check abook.link again.",
-                    )
-                }
-            } else {
-                items(shown, key = { it.id }) { entry ->
-                    AudiobookRow(entry, showBoard = activeQuery.isNotEmpty()) {
-                        m.open(Place.Audiobook(entry))
-                    }
-                }
             }
 
-            if (canLoadMore) {
-                item("more") {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), Alignment.Center) {
-                        Pill(if (m.abookBoardLoadingMore) "Loading more…" else "Load more", enabled = !m.abookBoardLoadingMore) {
-                            m.loadMoreAbookBoard(board)
+            if (latest.isNotEmpty() || trending.isNotEmpty() || topRated.isNotEmpty()) {
+                item("credit") {
+                    Text(
+                        "Releases from abook.link. Covers and charts from Audible, Apple Books and Open Library.",
+                        Modifier.padding(20.dp, 18.dp),
+                        p.text2,
+                        style = Type.small,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BooksSearchBar(
+    m: DuckModel,
+    query: String,
+    activeQuery: String,
+    keyboard: androidx.compose.ui.platform.SoftwareKeyboardController?,
+) {
+    val p = LocalPalette.current
+    OutlinedTextField(
+        value = query,
+        onValueChange = { m.updateAbookSearchQuery(it) },
+        placeholder = { Text("Search abook.link audiobooks") },
+        singleLine = true,
+        leadingIcon = { Icon(Icons.search, null, Modifier.size(18.dp), p.text2) },
+        trailingIcon = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (query.isNotBlank() && query.trim() != activeQuery) {
+                    IconButton({
+                        keyboard?.hide()
+                        m.runAbookSearch(query)
+                    }) { Icon(Icons.search, "Search audiobooks", Modifier.size(18.dp), p.orangeInk) }
+                }
+                if (query.isNotEmpty() || activeQuery.isNotEmpty()) {
+                    IconButton({
+                        keyboard?.hide()
+                        m.clearAbookSearch()
+                    }) { Icon(Icons.cross, "Clear search", Modifier.size(18.dp), p.text2) }
+                }
+            }
+        },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = {
+            keyboard?.hide()
+            m.runAbookSearch(query)
+        }),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun BooksErrorBanner(err: String, onRetry: () -> Unit) {
+    val p = LocalPalette.current
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.badBg).padding(16.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        Arrangement.spacedBy(10.dp),
+    ) {
+        Text(err, color = p.badText, style = Type.body)
+        Pill("Try again", onClick = onRetry)
+    }
+}
+
+@Composable
+private fun BookShelfHeader(title: String, onShowAll: () -> Unit) {
+    val p = LocalPalette.current
+    Row(
+        Modifier.fillMaxWidth().padding(top = 8.dp)
+            .clickable(onClickLabel = "Show all", role = Role.Button, onClick = onShowAll)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, Modifier.weight(1f).semantics { heading() }, p.text, style = Type.section)
+        Text("Show all", color = p.text2, style = Type.small)
+    }
+}
+
+/** Hero banner carousel for fresh abook.link releases, mirroring Home -> Movies & Shows' Stage. */
+@Composable
+private fun BookStage(m: DuckModel, entries: List<AbookEntry>) {
+    val pages = rememberPagerState { entries.size }
+    val wide = LocalWindowInfo.current.containerDpSize.width >= 600.dp
+    HorizontalPager(
+        pages,
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        pageSpacing = 10.dp,
+        pageSize = if (wide) PageSize.Fixed(340.dp) else PageSize.Fill,
+    ) { idx ->
+        val entry = entries[idx]
+        val art = m.artFor(entry)
+        val cover = m.coverFor(entry)
+        val badge = entry.boardName.ifEmpty { "Just dropped" }
+        val facts = buildList {
+            if (art != null && art.rating > 0.0) add("★ ${formatRating(art.rating)}")
+            if (entry.format.isNotEmpty()) add(entry.format)
+            val dur = entry.duration.ifEmpty { art?.duration.orEmpty() }
+            if (dur.isNotEmpty()) add(dur)
+            else entry.publishedAt?.let { add(relativeDate(it)) }
+        }.joinToString(" · ")
+        HeroBookBanner(
+            coverUrl = cover,
+            cacheKey = "abhero:${artCacheKey(entry)}:$cover",
+            badge = badge,
+            title = entry.displayTitle,
+            subtitle = entry.author.ifEmpty { entry.narrator },
+            facts = facts,
+            pageIndex = idx,
+            pageCount = entries.size,
+        ) { m.open(Place.Audiobook(entry)) }
+    }
+}
+
+@Composable
+private fun TrendingBookStage(m: DuckModel, books: List<TrendingBook>) {
+    val pages = rememberPagerState { books.size }
+    val wide = LocalWindowInfo.current.containerDpSize.width >= 600.dp
+    HorizontalPager(
+        pages,
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        pageSpacing = 10.dp,
+        pageSize = if (wide) PageSize.Fixed(340.dp) else PageSize.Fill,
+    ) { idx ->
+        val book = books[idx]
+        val facts = buildList {
+            if (book.rating > 0.0) add("★ ${formatRating(book.rating)}")
+            if (book.genre.isNotEmpty()) add(book.genre)
+            if (book.year > 0) add("${book.year}")
+        }.joinToString(" · ")
+        HeroBookBanner(
+            coverUrl = book.coverUrl,
+            cacheKey = "abthero:${book.id}",
+            badge = "Trending audiobook",
+            title = book.title,
+            subtitle = book.author,
+            facts = facts,
+            pageIndex = idx,
+            pageCount = books.size,
+        ) { m.open(Place.AbookPreview(book)) }
+    }
+}
+
+@Composable
+private fun HeroBookBanner(
+    coverUrl: String,
+    cacheKey: String,
+    badge: String,
+    title: String,
+    subtitle: String,
+    facts: String,
+    pageIndex: Int,
+    pageCount: Int,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier.fillMaxWidth().heightIn(min = 172.dp).clip(RoundedCornerShape(24.dp))
+            .background(Color(0xFF181C24))
+            .clickable(role = Role.Button, onClick = onClick),
+    ) {
+        // Soft dimmed backdrop behind the crisp square artwork so square covers never crop awkwardly.
+        if (coverUrl.isNotEmpty()) {
+            Poster(coverUrl, null, "${cacheKey}_bg", "audio", Modifier.matchParentSize())
+        }
+        Box(
+            Modifier.matchParentSize().background(
+                Brush.horizontalGradient(
+                    0f to Color(0xDB111318),
+                    0.45f to Color(0xEB111318),
+                    1f to Color(0xF5111318),
+                ),
+            ),
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(16.dp),
+            Arrangement.spacedBy(14.dp),
+            Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(104.dp).clip(RoundedCornerShape(14.dp))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp)),
+            ) {
+                Poster(coverUrl, null, cacheKey, "audio", Modifier.fillMaxSize())
+            }
+            Column(Modifier.weight(1f), Arrangement.spacedBy(5.dp)) {
+                Row(
+                    Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0xD9111318))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    Arrangement.spacedBy(5.dp),
+                    Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.audio, null, Modifier.size(14.dp), Obsidian.orange)
+                    Text(badge, color = Color.White, style = Type.tab, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text(title, color = Color(0xFFF1F4F9), style = Type.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (subtitle.isNotEmpty()) {
+                    Text(subtitle, color = Color(0xFFD0D7E5), style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(facts, Modifier.weight(1f), Color(0xFFA9B4C9), style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (pageCount > 1) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            repeat(pageCount) { i ->
+                                Box(
+                                    Modifier.size(if (i == pageIndex) 14.dp else 5.dp, 5.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(if (i == pageIndex) Obsidian.orange else Color.White.copy(alpha = 0.55f)),
+                                )
+                            }
                         }
                     }
                 }
@@ -553,29 +862,350 @@ fun AudiobooksFeed(m: DuckModel) {
     }
 }
 
+/** Square 1:1 audiobook cover card for shelves and grids (mirroring Movies/TV PickCard). */
+@Composable
+private fun BookCoverCard(
+    m: DuckModel,
+    entry: AbookEntry,
+    width: Dp,
+    showBoard: Boolean,
+    onClick: () -> Unit,
+) {
+    val p = LocalPalette.current
+    val art = m.artFor(entry)
+    val cover = m.coverFor(entry)
+    LaunchedEffect(entry.id) { if (m.artFor(entry) == null) m.hydrateAbookArt(listOf(entry), limit = 1) }
+    val badgeText = when {
+        art != null && art.rating > 0.0 -> "★ ${formatRating(art.rating)}"
+        entry.format.isNotEmpty() -> entry.format
+        else -> ""
+    }
+    val sub = buildList {
+        if (entry.author.isNotEmpty()) add(entry.author)
+        else if (showBoard && entry.boardName.isNotEmpty()) add(entry.boardName)
+        else entry.publishedAt?.let { add(relativeDate(it)) }
+    }.joinToString(" · ")
+
+    Column(Modifier.width(width).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button, onClick = onClick)) {
+        Box(Modifier.size(width).clip(RoundedCornerShape(12.dp)).background(p.high)) {
+            Poster(cover, null, "abcov:${artCacheKey(entry)}:$cover", "audio", Modifier.fillMaxSize())
+            if (badgeText.isNotEmpty()) {
+                Text(
+                    badgeText,
+                    Modifier.align(Alignment.TopEnd).padding(6.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(Color(0xD9111318))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    Color.White,
+                    style = Type.tab,
+                    maxLines = 1,
+                )
+            }
+        }
+        Text(
+            entry.displayTitle,
+            Modifier.padding(start = 3.dp, top = 6.dp),
+            p.text,
+            style = Type.tab,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (sub.isNotEmpty()) {
+            Text(
+                sub,
+                Modifier.padding(start = 3.dp, bottom = 3.dp),
+                p.text2,
+                style = Type.small,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrendingBookCard(book: TrendingBook, width: Dp, onClick: () -> Unit) {
+    val p = LocalPalette.current
+    val badgeText = when {
+        book.rating > 0.0 -> "★ ${formatRating(book.rating)}"
+        book.year > 0 -> "${book.year}"
+        else -> ""
+    }
+    Column(Modifier.width(width).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button, onClick = onClick)) {
+        Box(Modifier.size(width).clip(RoundedCornerShape(12.dp)).background(p.high)) {
+            Poster(book.coverUrl, null, "abtr:${book.id}", "audio", Modifier.fillMaxSize())
+            if (badgeText.isNotEmpty()) {
+                Text(
+                    badgeText,
+                    Modifier.align(Alignment.TopEnd).padding(6.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(Color(0xD9111318))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    Color.White,
+                    style = Type.tab,
+                    maxLines = 1,
+                )
+            }
+        }
+        Text(
+            book.title,
+            Modifier.padding(start = 3.dp, top = 6.dp),
+            p.text,
+            style = Type.tab,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (book.author.isNotEmpty()) {
+            Text(
+                book.author,
+                Modifier.padding(start = 3.dp, bottom = 3.dp),
+                p.text2,
+                style = Type.small,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+// ---- Full-Grid Browse Pages (matching BrowsePage on Movies & TV)
+
+/** Full adaptive cover-art grid for either "Just dropped" ([board] == null) or one abook.link board. */
+@Composable
+fun AbookBoardBrowsePage(m: DuckModel, board: AbookBoard?) {
+    val p = LocalPalette.current
+    val title = board?.label ?: "Just dropped"
+    val items = if (board == null) m.abookLatest else m.abookBoards[board].orEmpty()
+    val loading = if (board == null) m.abookLatestLoading else (m.abookBoard == board && m.abookBoardLoading)
+    val loadingMore = if (board == null) m.abookLatestLoadingMore else (m.abookBoard == board && m.abookBoardLoadingMore)
+    val problem = if (board == null) m.abookLatestProblem else if (m.abookBoard == board) m.abookBoardProblem else null
+    val canLoadMore = if (board == null) !m.abookLatestCursor.isNullOrEmpty() else !m.abookCursors[board].isNullOrEmpty()
+
+    LaunchedEffect(board) {
+        if (board == null) {
+            if (m.abookLatest.isEmpty()) m.readBooksHome() else m.hydrateAbookArt(m.abookLatest, limit = 30)
+        } else {
+            val cached = m.abookBoards[board]
+            if (cached == null) m.selectAbookBoard(board, force = true)
+            else m.hydrateAbookArt(cached, limit = 30)
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        PageTop(m, title)
+        Pull({
+            if (board == null) m.readBooksHome(again = true)?.join()
+            else m.selectAbookBoard(board, force = true)?.join()
+        }) {
+            LazyVerticalGrid(
+                GridCells.Adaptive(108.dp),
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp, 6.dp, 16.dp, 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                problem?.let { err ->
+                    item("err", { GridItemSpan(maxLineSpan) }) {
+                        BooksErrorBanner(err) {
+                            if (board == null) m.readBooksHome(again = true) else m.selectAbookBoard(board, force = true)
+                        }
+                    }
+                }
+                if (loading && items.isEmpty()) {
+                    item("load", { GridItemSpan(maxLineSpan) }) {
+                        Box(Modifier.fillMaxWidth().padding(48.dp), Alignment.Center) {
+                            CircularProgressIndicator(color = p.orange)
+                        }
+                    }
+                } else if (!loading && problem == null && items.isEmpty()) {
+                    item("empty", { GridItemSpan(maxLineSpan) }) {
+                        Empty("No releases here", "Pull down to check abook.link again.")
+                    }
+                } else {
+                    items(items, key = { it.id }) { entry ->
+                        BoxWithConstraints {
+                            BookCoverCard(m, entry, maxWidth, showBoard = board == null) {
+                                m.open(Place.Audiobook(entry))
+                            }
+                        }
+                    }
+                }
+                if (canLoadMore) {
+                    item("more", { GridItemSpan(maxLineSpan) }) {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 10.dp), Alignment.Center) {
+                            Pill(if (loadingMore) "Loading more…" else "Load more", enabled = !loadingMore) {
+                                if (board == null) m.loadMoreAbookLatest() else m.loadMoreAbookBoard(board)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Full adaptive cover-art grid for Trending or Top Rated audiobook charts. */
+@Composable
+fun AbookTrendingBrowsePage(m: DuckModel, title: String, topRated: Boolean) {
+    val books = if (topRated) m.abookTopRated else m.abookTrending
+    Column(Modifier.fillMaxSize()) {
+        PageTop(m, title)
+        if (books.isEmpty()) {
+            Empty("Nothing here right now", "Pull down on Books to refresh charts.")
+        } else {
+            LazyVerticalGrid(
+                GridCells.Adaptive(108.dp),
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp, 6.dp, 16.dp, 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(books, key = { it.id }) { book ->
+                    BoxWithConstraints {
+                        TrendingBookCard(book, maxWidth) { m.open(Place.AbookPreview(book)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Trending Audiobook Preview -> Live abook.link Lookup (mirroring Movies/TV PreviewPage)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AudiobookRow(entry: AbookEntry, showBoard: Boolean, onOpen: () -> Unit) {
+fun AudiobookPreviewPage(m: DuckModel, book: TrendingBook) {
+    val p = LocalPalette.current
+    val largeFont = LocalDensity.current.fontScale >= 1.5f
+    var titleOnly by rememberSaveable(book.id) { mutableStateOf(false) }
+
+    val cleanTitle = remember(book.title) { cleanBookTitleForLookup(book.title) }
+    val authorSurname = remember(book.author) { book.author.trim().substringAfterLast(' ').takeIf { it.length > 2 }.orEmpty() }
+    val searchTerm = if (titleOnly || authorSurname.isEmpty()) cleanTitle else "$cleanTitle $authorSurname"
+
+    val read = load(book.id, searchTerm) {
+        if (!m.abookReady) emptyList() else m.searchAbooks(searchTerm)
+    }
+
+    Behind(book.coverUrl, null, "abprev:${book.id}") {
+        PageTop(m, "Audiobook")
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item("hero") {
+                val coverBlock: @Composable () -> Unit = {
+                    Box(Modifier.size(116.dp).clip(RoundedCornerShape(16.dp)).background(p.high)) {
+                        Poster(book.coverUrl, null, "abtr:${book.id}", "audio", Modifier.fillMaxSize())
+                    }
+                }
+                val infoBlock: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(book.title, Modifier.semantics { heading() }, p.text, style = Type.heading)
+                        if (book.author.isNotEmpty()) Text(book.author, color = p.text2, style = Type.body)
+                        if (book.narrator.isNotEmpty()) Text("Narrated by ${book.narrator}", color = p.text2, style = Type.small)
+                        val facts = buildList {
+                            if (book.rating > 0.0) add("★ ${formatRating(book.rating)}")
+                            if (book.duration.isNotEmpty()) add(book.duration)
+                            if (book.genre.isNotEmpty()) add(book.genre)
+                            if (book.year > 0) add("${book.year}")
+                        }
+                        if (facts.isNotEmpty()) {
+                            FlowRow(
+                                Modifier.padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                facts.forEach { fact ->
+                                    Text(
+                                        fact,
+                                        Modifier.clip(RoundedCornerShape(6.dp)).background(p.high).padding(horizontal = 7.dp, vertical = 2.dp),
+                                        p.text2,
+                                        style = Type.small,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (largeFont) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low.copy(alpha = 0.92f)).padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        coverBlock()
+                        infoBlock()
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low.copy(alpha = 0.92f)).padding(16.dp),
+                        Arrangement.spacedBy(14.dp),
+                        Alignment.Top,
+                    ) {
+                        coverBlock()
+                        Box(Modifier.weight(1f)) { infoBlock() }
+                    }
+                }
+            }
+
+            item("matchesHeader") {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Releases on abook.link", Modifier.weight(1f).semantics { heading() }, p.text, style = Type.section)
+                    if (!titleOnly && authorSurname.isNotEmpty()) {
+                        TextButton({ titleOnly = true }) { Text("Title only", color = p.orangeInk) }
+                    }
+                }
+            }
+
+            val matches = read.value
+            if (matches == null) {
+                item("waiting") { Waiting(read, "Checking abook.link for \"$searchTerm\"") }
+            } else if (matches.isEmpty()) {
+                item("none") {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low).padding(18.dp),
+                        Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text("No matching release found for \"$searchTerm\".", color = p.text2, style = Type.body)
+                        if (!titleOnly && authorSurname.isNotEmpty()) {
+                            Pill("Search title only", Modifier.fillMaxWidth(), main = true) { titleOnly = true }
+                        }
+                        Pill("Search in Books", Modifier.fillMaxWidth()) {
+                            m.clearStack()
+                            m.runAbookSearch(cleanTitle)
+                        }
+                    }
+                }
+            } else {
+                items(matches, key = { it.id }) { entry ->
+                    val enriched = if (entry.coverUrl.isEmpty() && book.coverUrl.isNotEmpty()) entry.copy(coverUrl = book.coverUrl) else entry
+                    AudiobookMatchRow(enriched) { m.open(Place.Audiobook(enriched)) }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AudiobookMatchRow(entry: AbookEntry, onOpen: () -> Unit) {
     val p = LocalPalette.current
     Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .background(p.low)
-            .clickable(onClickLabel = "Open audiobook", role = Role.Button, onClick = onOpen)
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(p.low)
+            .clickable(onClickLabel = "Open release", role = Role.Button, onClick = onOpen)
             .padding(14.dp),
         Arrangement.spacedBy(12.dp),
         Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(p.high),
-            Alignment.Center,
-        ) {
-            Icon(Icons.audio, null, Modifier.size(22.dp), p.orangeInk)
+        Box(Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)).background(p.high)) {
+            Poster(entry.coverUrl, null, "abm:${entry.id}:${entry.coverUrl}", "audio", Modifier.fillMaxSize())
         }
         Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
-            Text(entry.title, color = p.text, style = Type.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(entry.displayTitle, color = p.text, style = Type.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val credits = listOfNotNull(
                 entry.author.ifEmpty { null },
                 entry.narrator.ifEmpty { null }?.let { "Narrated by $it" },
@@ -585,14 +1215,12 @@ private fun AudiobookRow(entry: AbookEntry, showBoard: Boolean, onOpen: () -> Un
             }
             val meta = buildList {
                 if (entry.format.isNotEmpty()) add(entry.format)
-                if (showBoard && entry.boardName.isNotEmpty()) add(entry.boardName)
+                if (entry.duration.isNotEmpty()) add(entry.duration)
+                if (entry.boardName.isNotEmpty()) add(entry.boardName)
                 entry.publishedAt?.let { add(relativeDate(it)) }
             }
             if (meta.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     meta.forEachIndexed { idx, label ->
                         if (idx == 0 && entry.format.isNotEmpty()) {
                             Text(
@@ -612,6 +1240,8 @@ private fun AudiobookRow(entry: AbookEntry, showBoard: Boolean, onOpen: () -> Un
     }
 }
 
+// ---- Detail Page with Blurred Cover Backdrop & Live Unlock -> NZBduck Flow
+
 /** Detail page for one abook.link audiobook with live Unlock -> Indexer Search -> NZBduck send flow. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -628,6 +1258,11 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toSer
     var category by rememberSaveable(initial.id, m.abook?.category) { mutableStateOf(m.abook?.category?.ifEmpty { "audio" } ?: "audio") }
     var confirmResend by remember { mutableStateOf(false) }
 
+    val art = m.artFor(entry)
+    val coverUrl = m.coverFor(entry)
+    val narrator = entry.narrator.ifEmpty { art?.narrator.orEmpty() }
+    val durationText = entry.duration.ifEmpty { art?.duration.orEmpty() }
+
     val grab = m.abookGrabs[entry.id] ?: AbookGrabState()
     val sent = grab.result != null
     val knownCats = remember(m.categories, category) {
@@ -635,6 +1270,7 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toSer
     }
 
     LaunchedEffect(initial.id, detailRound) {
+        if (m.coverFor(entry).isEmpty()) m.hydrateAbookArt(listOf(entry), limit = 1)
         if (!entry.detailed || detailRound > 0) {
             loadingDetails = true
             detailProblem = null
@@ -646,11 +1282,7 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toSer
         }
     }
 
-    LaunchedEffect(grab.result) {
-        grab.result?.let { msg -> m.notice = Notice(msg) }
-    }
-
-    Column(Modifier.fillMaxSize()) {
+    Behind(coverUrl, null, "abdet:${entry.id}:$coverUrl") {
         PageTop(m, "Audiobook")
         LazyColumn(
             Modifier.fillMaxSize(),
@@ -659,27 +1291,22 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toSer
         ) {
             item("hero") {
                 val coverBlock: @Composable () -> Unit = {
-                    Box(Modifier.size(96.dp).clip(RoundedCornerShape(14.dp))) {
-                        Tile("audio", 96.dp, 96.dp)
-                        if (entry.coverUrl.isNotEmpty()) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context).data(entry.coverUrl).build(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
+                    Box(Modifier.size(112.dp).clip(RoundedCornerShape(16.dp)).background(p.high)) {
+                        Poster(coverUrl, null, "abcov:${artCacheKey(entry)}:$coverUrl", "audio", Modifier.fillMaxSize())
                     }
                 }
                 val infoBlock: @Composable () -> Unit = {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(entry.title, Modifier.semantics { heading() }, p.text, style = Type.title)
+                        Text(entry.displayTitle, Modifier.semantics { heading() }, p.text, style = Type.title)
+                        if (entry.series.isNotEmpty()) Text(entry.series, color = p.orangeInk, style = Type.small)
                         if (entry.author.isNotEmpty()) Text(entry.author, color = p.text2, style = Type.body)
-                        if (entry.narrator.isNotEmpty()) Text("Narrated by ${entry.narrator}", color = p.text2, style = Type.small)
+                        if (narrator.isNotEmpty()) Text("Narrated by $narrator", color = p.text2, style = Type.small)
                         val facts = buildList {
+                            if (art != null && art.rating > 0.0) add("★ ${formatRating(art.rating)}")
                             if (entry.format.isNotEmpty()) add(entry.format)
-                            if (entry.duration.isNotEmpty()) add(entry.duration)
+                            if (durationText.isNotEmpty()) add(durationText)
                             if (entry.sizeBytes > 0) add(size(entry.sizeBytes))
+                            if (entry.year > 0) add("${entry.year}")
                             if (entry.boardName.isNotEmpty()) add(entry.boardName)
                             entry.publishedAt?.let { add(relativeDate(it)) }
                         }
@@ -703,7 +1330,7 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toSer
                 }
                 if (largeFont) {
                     Column(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low).padding(16.dp),
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low.copy(alpha = 0.92f)).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         coverBlock()
@@ -711,7 +1338,7 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toSer
                     }
                 } else {
                     Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low).padding(16.dp),
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.low.copy(alpha = 0.92f)).padding(16.dp),
                         Arrangement.spacedBy(14.dp),
                         Alignment.Top,
                     ) {
@@ -867,6 +1494,8 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toSer
         }
     }
 }
+
+private fun formatRating(r: Double): String = String.format(Locale.US, "%.1f", r)
 
 private fun relativeDate(instant: Instant): String {
     val now = Instant.now()

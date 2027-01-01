@@ -23,6 +23,12 @@ import kotlin.coroutines.resumeWithException
 data class Connection(val home: String, val away: String, val key: String, val user: String = "", /** Sent to the away address only. */ val headers: Map<String, String> = emptyMap()) {
     // Never the secrets, wherever this ends up being printed.
     override fun toString() = "Connection"
+
+    /** Whether this still points at the server [other] does. One address in common is enough, as adding an away address is common. */
+    fun sameServer(other: Connection): Boolean {
+        fun same(a: String, b: String) = a.isNotBlank() && a.trim().trimEnd('/').equals(b.trim().trimEnd('/'), ignoreCase = true)
+        return same(home, other.home) || same(away, other.away)
+    }
 }
 
 private val HEADER_NAME = Regex("[A-Za-z0-9-]+")

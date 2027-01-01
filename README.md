@@ -14,14 +14,13 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/home.png" width="23%" alt="Home in DarkDuck Obsidian with trending discovery, coming up and just added">
-  <img src="docs/screenshots/usenet.png" width="23%" alt="Usenet tab with live speed sparkline and download and unpacking progress">
-  <img src="docs/screenshots/torrents.png" width="23%" alt="Torrents tab with qBittorrent speeds, filters, categories and active transfers">
-  <img src="docs/screenshots/library.png" width="23%" alt="Library grid showing complete shows and missing episode counts">
+  <img src="docs/showcase.webp" width="320" alt="A tour of DUCK: browsing Home, opening a movie, picking a release, watching it join the Usenet queue, checking a torrent and looking at the month calendar">
 </p>
 
+<p align="center"><sub>Find a movie, pick a release and watch it arrive. The tour uses made-up titles and sample servers.</sub></p>
+
 <details>
-<summary><strong>More screenshots</strong> · RubberDuck Daylight theme, Month calendar and Add to Radarr</summary>
+<summary><strong>Screenshots</strong> · RubberDuck Daylight theme, Month calendar and Add to Radarr</summary>
 
 #### RubberDuck Daylight, Month calendar & Add sheet
 
@@ -38,7 +37,7 @@
 | Service | Where it lives | What DUCK does |
 | --- | --- | --- |
 | **[NZBduck](https://github.com/Nomadcxx/NZBduck)** | **Usenet** | Dedicated Queue & History views, live speed sparkline, timed pause (presets or custom duration), queue reordering, password prompts, warnings and local-only history archiving without deleting from NZBduck. |
-| **qBittorrent** | **Torrents** | Dedicated tab with download/upload speeds, alternative speed limits toggle, state filters (`Downloading`, `Seeding`, `Finished`, `Paused`, `Broken`), category & tag pills, sorting, multi-select batch actions and torrent history. |
+| **qBittorrent** | **Torrents** | Dedicated tab with download/upload speeds, alternative speed limits toggle, state filters (`Downloading`, `Seeding`, `Finished`, `Paused`, `Broken`), category & tag pills, sorting, multi-select batch actions, torrent history, and a page for each torrent with its files, trackers and peers. |
 | **Sonarr** | **Home**, **Library** | Add shows by title or `tvdb:ID`, browse your library, view **Coming up** as a list or month calendar, review **On the way**, **Wanted** and **History**, toggle monitoring, pick releases manually and run manual imports. |
 | **Radarr** | **Home**, **Library** | Add movies by title or `tmdb:ID`, pick quality profiles, root folders, availability and tags, browse **Collections**, **Coming up**, **Wanted** and **History**, pick releases and import files by hand. |
 | **abook.link** | **Home → Books**, **Services** | Native zero-daemon audiobook browser across all 9 major release boards, catalogue search, cover/narrator/format/duration details, one-tap unlock and automatic NZB resolution (`NZBKing` → `NZBIndex` → `EasyNews` → `Binsearch`) straight into NZBduck with the archive password and category (`audio`). |
@@ -59,7 +58,7 @@ flowchart LR
 ## Highlights
 
 - **Content-first Home & Discovery**: Switch between **For you**, **Movies**, **Shows** and (when configured) **Books** to browse the trending carousel, **Coming up**, **Just added**, recommendations and audiobook release boards. Works out of the box with Radarr and TVmaze, or add a free TMDB key in **Services** for genres, streaming providers, cast and similar titles. Open **Customise Home** to reorder or hide rows or enable compact posters.
-- **Native Audiobooks (`abook.link`)**: Enter a `"Look up and unlock"` `abook.link` developer key under **Services → Audiobooks** — no companion daemon needed. Browse latest releases across `Sci-Fi`, `Fiction`, `History`, `Action & Adventure`, `Lectures`, `Science`, `Post-Apocalyptic`, `Politics` and `Philosophy`, search across boards, inspect full metadata and cover art, and unlock straight into NZBduck via NZBIndex and Binsearch out of the box (plus optional NZBKing and EasyNews logins for deeper retention).
+- **Native Audiobooks (`abook.link`)**: Enter a `"Look up and unlock"` `abook.link` developer key under **Services → Audiobooks** — no companion daemon needed. Browse trending and newly released books with covers and ratings, latest releases across `Sci-Fi`, `Fiction`, `History`, `Action & Adventure`, `Lectures`, `Science`, `Post-Apocalyptic`, `Politics` and `Philosophy`, search across boards, inspect full metadata, and unlock straight into NZBduck via NZBIndex and Binsearch out of the box (plus optional NZBKing and EasyNews logins for deeper retention).
 - **Five first-class tabs**: `Home`, `Usenet`, `Torrents`, `Library` and `Services` — no side drawer. Open **Services → Navigation** to reorder tabs, choose your starting tab or toggle horizontal swipe navigation.
 - **Share & offline outbox**: Share `.nzb` files, `.torrent` files, links or magnets directly to DUCK. If a downloader is unreachable, DUCK queues them safely in an offline outbox until it answers again.
 - **Thoughtful library controls**: Search for missing episodes one show at a time (never flooding indexers), pick individual releases sorted by custom format score or rejection count, and handle manual imports without leaving your phone.
@@ -102,6 +101,7 @@ Open **Services → Notifications** for opt-in background checks via Android's `
 | Home & away routing | Set a local address, an away address or both. DUCK tries local first, requires HTTPS away from home, disables redirects so credentials never leak across hosts, and sends custom headers (e.g. Cloudflare Access) to the away route only. |
 | Credential storage | Server keys, logins, custom headers, TMDB tokens, `abook.link` keys and optional NZBKing/EasyNews logins are encrypted at rest with Android Keystore (`AES-256-GCM`). |
 | Encrypted backups | Save and restore password-protected `.duckbackup` files (`PBKDF2-HMAC-SHA256`, 600,000 rounds + `AES-256-GCM`) covering services, `abook.link`/indexer config, layout, widgets and archived history. Notifications stay opt-in per device. |
+| Cover lookups | When `abook.link` is connected, DUCK looks up covers and ratings by sending book titles and authors to Audible, Apple Books and Open Library. No account or key is sent. |
 | Privacy & Lock DUCK | Optional biometric/device lock hides in-app screens, redacts home screen widget titles and posters, and keeps lock-screen alerts generic. |
 | Safe writes & NZB checks | State-changing requests run once on a fresh connection with `503` auto-retry disabled so dropped replies never duplicate adds or unlocks. Resolved NZBs are XXE-checked, structure-validated and normalised to UTF-8 before being sent to NZBduck. |
 

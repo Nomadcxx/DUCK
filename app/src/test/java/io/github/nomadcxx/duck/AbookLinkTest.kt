@@ -7,11 +7,14 @@ import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.Base64
 
 class AbookLinkTest {
@@ -113,6 +116,62 @@ class AbookLinkTest {
             assertEquals(sampleCode, unlocked.searchString)
             assertEquals("archive-secret", unlocked.password)
             assertTrue(unlocked.thanked)
+        } finally {
+            srv.close()
+        }
+    }
+
+    @Test fun abookClientLatestAllDecodesRichBookMetadataAndPagination() = runBlocking {
+        val srv = MockWebServer()
+        srv.start()
+        val origin = srv.url("/").toString().trimEnd('/')
+        srv.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.url.encodedPath != "/api/abook/v1/books") return MockResponse(code = 404)
+                val before = request.url.queryParameter("before")
+                return when (before) {
+                    null -> MockResponse(
+                        body = """{"items":[
+                            {"id":"201","subject":"Frank Herbert - Dune (M4B)","board":{"slug":"science-fiction-7","name":"Sci-Fi"},"book":{"title":"Dune","author":"Frank Herbert","narrator":"Scott Brick","format":"m4b","duration":"21h 2m","year":1965,"series":"Dune","seriesNumber":1}},
+                            {"id":"202","subject":"Fallback Thread Title","board":{"slug":"history-34","name":"History"},"book":{"author":"B. Historian","year":"2021","series":"Chronicles"}}
+                        ],"nextBefore":"202"}""",
+                    )
+                    "202" -> MockResponse(
+                        body = """{"items":[
+                            {"id":"200","subject":"Older Book","board":{"slug":"general-fiction-13","name":"Fiction"},"book":{"title":"Older Book","author":"C. Writer","year":999}}
+                        ],"nextBefore":null}""",
+                    )
+                    else -> MockResponse(code = 404)
+                }
+            }
+        }
+        try {
+            val client = AbookClient(origin, "abook_TESTKEY", paceMillis = 0)
+            val page1 = client.latestAll()
+            assertEquals(2, page1.items.size)
+            assertEquals("202", page1.nextBefore)
+
+            val first = page1.items[0]
+            assertEquals("Dune", first.cleanTitle)
+            assertEquals("Dune", first.displayTitle)
+            assertEquals("Frank Herbert", first.author)
+            assertEquals("Scott Brick", first.narrator)
+            assertEquals("M4B", first.format)
+            assertEquals("21h 2m", first.duration)
+            assertEquals(1965, first.year)
+            assertEquals("Dune #1", first.series)
+            assertEquals(AbookBoard.SciFi, first.board)
+
+            val second = page1.items[1]
+            assertEquals("", second.cleanTitle)
+            assertEquals("Fallback Thread Title", second.displayTitle)
+            assertEquals(2021, second.year)
+            assertEquals("Chronicles", second.series)
+
+            val page2 = client.latestAll("202")
+            assertEquals(1, page2.items.size)
+            assertNull(page2.nextBefore)
+            assertEquals(0, page2.items[0].year) // out-of-range year ignored
         } finally {
             srv.close()
         }
@@ -324,6 +383,192 @@ class AbookLinkTest {
         assertTrue(capped.toByteArray(StandardCharsets.UTF_8).size <= 180)
     }
 
+    @Test fun audiobookArtResolvesAudibleItunesOpenLibraryAndPersistsCache() = runBlocking {
+        val srv = MockWebServer()
+        srv.start()
+        val origin = srv.url("/").toString().trimEnd('/')
+        var requests = 0
+        srv.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requests++
+                val path = request.url.encodedPath
+                return when (path) {
+                    "/1.0/catalog/products" -> {
+                        val title = request.url.queryParameter("title").orEmpty()
+                        val kw = request.url.queryParameter("keywords").orEmpty()
+                        when {
+                            title == "Project Hail Mary" -> MockResponse(
+                                body = """{"products":[
+                                    {"asin":"B08G9PRS1K","title":"Project Hail Mary","authors":[{"name":"Andy Weir"}],"narrators":[{"name":"Ray Porter"}],"product_images":{"500":"https://m.media-amazon.com/images/I/hailmary500.jpg"},"runtime_length_min":970,"rating":{"overall_distribution":{"average_rating":4.89,"display_average_rating":"4.9","num_ratings":142000}}}
+                                ]}""",
+                            )
+                            title == "Keyword Hit" -> MockResponse(body = """{"products":[]}""")
+                            "Keyword Hit" in kw -> MockResponse(
+                                body = """{"products":[
+                                    {"asin":"B00KEYWORD","title":"Keyword Hit: Special Edition","authors":[{"name":"Jane Author"}],"product_images":{"500":"https://m.media-amazon.com/images/I/kw500.jpg"},"runtime_length_min":420,"rating":{"overall_distribution":{"average_rating":4.61,"display_average_rating":"4.6","num_ratings":80}}}
+                                ]}""",
+                            )
+                            else -> MockResponse(body = """{"products":[]}""")
+                        }
+                    }
+                    "/search" -> {
+                        val term = request.url.queryParameter("term").orEmpty()
+                        if ("Apple Only" in term) {
+                            MockResponse(
+                                body = """{"results":[
+                                    {"collectionName":"Apple Only (Unabridged)","artistName":"Sam Writer","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Books/100x100bb.jpg"}
+                                ]}""",
+                            )
+                        } else {
+                            MockResponse(body = """{"results":[]}""")
+                        }
+                    }
+                    "/search.json" -> {
+                        val title = request.url.queryParameter("title").orEmpty()
+                        if (title == "Open Library Book") {
+                            MockResponse(
+                                body = """{"docs":[
+                                    {"title":"Open Library Book","author_name":["Ada Story"],"cover_i":987654}
+                                ]}""",
+                            )
+                        } else {
+                            MockResponse(body = """{"docs":[]}""")
+                        }
+                    }
+                    else -> MockResponse(code = 404)
+                }
+            }
+        }
+        val tmpDir = Files.createTempDirectory("duck-art-test").toFile()
+        val cacheFile = File(tmpDir, "abook_art_v1.json")
+        try {
+            val client = AudiobookArtClient(
+                audibleOrigin = origin,
+                itunesOrigin = origin,
+                openLibraryOrigin = origin,
+                appleRssOrigin = origin,
+                cacheFile = cacheFile,
+            )
+
+            // 1. Direct Audible title+author hit
+            val hailEntry = AbookEntry("1", "Andy Weir - Project Hail Mary", cleanTitle = "Project Hail Mary", author = "Andy Weir")
+            val hail = client.resolve(hailEntry)
+            assertNotNull(hail)
+            assertEquals("https://m.media-amazon.com/images/I/hailmary500.jpg", hail!!.coverUrl)
+            assertEquals(4.9, hail.rating, 0.001)
+            assertEquals(142000, hail.ratingCount)
+            assertEquals("16h 10m", hail.duration)
+            assertEquals("Ray Porter", hail.narrator)
+            assertEquals("Audible", hail.source)
+
+            // 2. Audible title+author miss -> Audible keywords hit
+            val kwEntry = AbookEntry("2", "Keyword Hit", cleanTitle = "Keyword Hit", author = "Jane Author")
+            val kw = client.resolve(kwEntry)
+            assertEquals("https://m.media-amazon.com/images/I/kw500.jpg", kw?.coverUrl)
+            assertEquals("7h", kw?.duration)
+
+            // 3. Audible miss -> iTunes hit with 100x100bb -> 600x600bb upgrade
+            val appleEntry = AbookEntry("3", "Apple Only (Unabridged)", cleanTitle = "Apple Only", author = "Sam Writer")
+            val apple = client.resolve(appleEntry)
+            assertEquals("https://is1-ssl.mzstatic.com/image/thumb/Books/600x600bb.jpg", apple?.coverUrl)
+            assertEquals("Apple Books", apple?.source)
+
+            // 4. Audible + iTunes miss -> Open Library hit
+            val olEntry = AbookEntry("4", "Open Library Book", cleanTitle = "Open Library Book", author = "Ada Story")
+            val ol = client.resolve(olEntry)
+            assertEquals("https://covers.openlibrary.org/b/id/987654-L.jpg", ol?.coverUrl)
+            assertEquals("Open Library", ol?.source)
+
+            // 5. Direct cover remember rejects private LAN / javascript URLs and persists valid HTTPS
+            val directEntry = AbookEntry("5", "Direct Book", cleanTitle = "Direct Book", author = "Direct Author")
+            client.rememberDirectCover(directEntry, "javascript:alert(1)")
+            client.rememberDirectCover(directEntry, "https://192.168.1.2/cover.jpg")
+            client.rememberDirectCover(directEntry, "https://covers.example.com/direct.jpg")
+
+            // 6. Fresh client reads persisted disk cache with zero network requests
+            val countBeforeReload = requests
+            val reloaded = AudiobookArtClient(
+                audibleOrigin = origin,
+                itunesOrigin = origin,
+                openLibraryOrigin = origin,
+                appleRssOrigin = origin,
+                cacheFile = cacheFile,
+            )
+            assertEquals("https://m.media-amazon.com/images/I/hailmary500.jpg", reloaded.resolve(hailEntry)?.coverUrl)
+            assertEquals("https://covers.example.com/direct.jpg", reloaded.resolve(directEntry)?.coverUrl)
+            assertEquals(countBeforeReload, requests)
+        } finally {
+            srv.close()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test fun audiobookArtTrendingChartsAndTopRatedFiltering() = runBlocking {
+        val srv = MockWebServer()
+        srv.start()
+        val origin = srv.url("/").toString().trimEnd('/')
+        srv.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.url.encodedPath) {
+                "/api/v2/au/audio-books/top/25/audio-books.json" -> MockResponse(code = 404)
+                "/api/v2/us/audio-books/top/25/audio-books.json" -> MockResponse(
+                    body = """{"feed":{"results":[
+                        {"id":"1001","name":"Red Rising (Unabridged)","artistName":"Pierce Brown","releaseDate":"2014-01-28","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg","genres":[{"name":"Audiobooks"},{"name":"Sci-Fi & Fantasy"}]},
+                        {"id":"1002","name":"No Art Book","artistName":"Nobody","artworkUrl100":"http://insecure.example/100x100bb.jpg"}
+                    ]}}""",
+                )
+                "/1.0/catalog/products" -> MockResponse(
+                    body = """{"products":[
+                        {"asin":"B01","title":"English Classic (Unabridged)","language":"english","authors":[{"name":"Author One"}],"narrators":[{"name":"Voice One"}],"product_images":{"500":"https://m.media-amazon.com/images/I/c1.jpg"},"runtime_length_min":545,"release_date":"2020-05-01","rating":{"overall_distribution":{"average_rating":4.89,"display_average_rating":"4.9","num_ratings":200}}},
+                        {"asin":"B02","title":"English Classic","language":"english","authors":[{"name":"Author One"}],"product_images":{"500":"https://m.media-amazon.com/images/I/c1dup.jpg"},"rating":{"overall_distribution":{"average_rating":4.81,"display_average_rating":"4.8","num_ratings":100}}},
+                        {"asin":"B03","title":"Too Few Reviews","language":"english","authors":[{"name":"Author Two"}],"product_images":{"500":"https://m.media-amazon.com/images/I/c3.jpg"},"rating":{"overall_distribution":{"average_rating":5.0,"display_average_rating":"5.0","num_ratings":5}}},
+                        {"asin":"B04","title":"Deutsch Buch","language":"german","authors":[{"name":"Autor Drei"}],"product_images":{"500":"https://m.media-amazon.com/images/I/c4.jpg"},"rating":{"overall_distribution":{"average_rating":4.89,"display_average_rating":"4.9","num_ratings":500}}}
+                    ]}""",
+                )
+                else -> MockResponse(code = 404)
+            }
+        }
+        try {
+            val client = AudiobookArtClient(audibleOrigin = origin, appleRssOrigin = origin)
+
+            // Falls back from 404 AU feed to US feed, strips suffix, upgrades 600x600bb, filters insecure cover.
+            val trending = client.trending("AU")
+            assertEquals(1, trending.size)
+            assertEquals("Red Rising", trending[0].title)
+            assertEquals("Pierce Brown", trending[0].author)
+            assertEquals("https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg", trending[0].coverUrl)
+            assertEquals("Sci-Fi & Fantasy", trending[0].genre)
+            assertEquals(2014, trending[0].year)
+
+            // Filters out non-English, num_ratings < 25, and deduplicates same (title, author).
+            val rated = client.topRated(10)
+            assertEquals(1, rated.size)
+            assertEquals("English Classic", rated[0].title)
+            assertEquals("Voice One", rated[0].narrator)
+            assertEquals("9h 5m", rated[0].duration)
+            assertEquals(2020, rated[0].year)
+        } finally {
+            srv.close()
+        }
+    }
+
+    @Test fun audiobookArtMatchingAndFormattingHelpers() {
+        assertTrue(matchScore("Dune", "Frank Herbert", "Dune (Unabridged)", "Frank Herbert") >= 100)
+        assertTrue(matchScore("The Martian", "Andy Weir", "The Martian", "Andy Weir") >= 100)
+        assertEquals(0, matchScore("Dune", "Frank Herbert", "Dune", "Wrong Author"))
+        assertEquals(0, matchScore("Dune", "Frank Herbert", "Completely Unrelated", "Frank Herbert"))
+        assertTrue(matchScore("The Way of Kings", "Brandon Sanderson", "The Way of Kings", "B. Sanderson") > 0)
+        assertTrue(matchScore("Project Hail Mary", "Andy Weir", "Project Hail Mary", "A. W.") > 0)
+
+        assertEquals("https://is1-ssl.mzstatic.com/x/600x600bb.jpg", upgradeAppleArt("https://is1-ssl.mzstatic.com/x/100x100bb.jpg"))
+        assertEquals("", upgradeAppleArt("http://insecure.example/100x100bb.jpg"))
+        assertEquals("Foundation", stripAudiobookSuffix("Foundation (Unabridged) [M4B]"))
+        assertEquals("11h 20m", formatRuntimeMinutes(680))
+        assertEquals("3h", formatRuntimeMinutes(180))
+        assertEquals("45m", formatRuntimeMinutes(45))
+        assertEquals("", formatRuntimeMinutes(0))
+        assertEquals("dune|frank herbert", artCacheKey(AbookEntry("9", "Frank Herbert - Dune", cleanTitle = "Dune", author = "Frank Herbert")))
+    }
+
     @Test fun backupAndDeepLinkSupportAudiobooks() {
         val cfg = AbookConfig("https://abook.link/", "abook_test123", "audio", "u1", "p1", "u2", "p2")
         val restored = openBackup(Backup(abook = cfg).lock("long-pass-1"), "long-pass-1")
@@ -332,5 +577,32 @@ class AbookLinkTest {
 
         assertEquals(DeepLink.OpenTab(Tab.Home, homeAudiobooks = true), parseDeepLink("duck://audiobooks"))
         assertEquals(DeepLink.OpenTab(Tab.Home, homeAudiobooks = true), parseDeepLink("duck://books"))
+    }
+
+    @Test fun anUnreachableCoverSourceIsNotRememberedAsNoCover() = runBlocking {
+        var up = false
+        var asked = 0
+        val srv = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    asked++
+                    return if (up) MockResponse(body = """{"products":[],"results":[],"docs":[]}""") else MockResponse(code = 503)
+                }
+            }
+            start()
+        }
+        val origin = srv.url("/").toString().trimEnd('/')
+        val client = AudiobookArtClient(audibleOrigin = origin, itunesOrigin = origin, openLibraryOrigin = origin)
+        val entry = AbookEntry("1", "A Book", cleanTitle = "A Book", author = "A Writer")
+        assertTrue(runCatching { client.resolve(entry) }.exceptionOrNull() is java.io.IOException)
+        up = true
+        val before = asked
+        assertNull(client.resolve(entry))
+        assertTrue("asked again once it answers", asked > before)
+        val after = asked
+        // A real "no such book" is remembered.
+        assertNull(client.resolve(entry))
+        assertEquals(after, asked)
+        srv.close()
     }
 }
