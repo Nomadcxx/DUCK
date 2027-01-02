@@ -4,7 +4,8 @@ import java.net.URI
 
 /** Navigation-only targets opened from duck:// links, widgets and notifications. */
 sealed interface DeepLink {
-    data class OpenTab(val tab: Tab, val libraryTab: String = "", val usenetSection: String = "", val homeAudiobooks: Boolean = false) : DeepLink
+    data class OpenTab(val tab: Tab, val usenetSection: String = "", val homeAudiobooks: Boolean = false) : DeepLink
+    data class OpenLibrary(val section: String = "") : DeepLink
     data class OpenTitle(val kind: Kind, val id: Long) : DeepLink
     data class OpenAdd(val kind: Kind) : DeepLink
 }
@@ -30,12 +31,12 @@ fun parseDeepLink(raw: String?): DeepLink? {
             "usenet" -> DeepLink.OpenTab(Tab.Usenet, usenetSection = USENET_QUEUE)
             "activity" -> DeepLink.OpenTab(Tab.Usenet, usenetSection = USENET_HISTORY)
             "torrents" -> DeepLink.OpenTab(Tab.Torrents)
-            "library" -> DeepLink.OpenTab(Tab.Library)
-            "calendar" -> DeepLink.OpenTab(Tab.Library, libraryTab = COMING)
-            "arriving" -> DeepLink.OpenTab(Tab.Library, libraryTab = "On the way")
-            "shows" -> DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Sonarr.many)
-            "movies" -> DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Radarr.many)
-            "services" -> DeepLink.OpenTab(Tab.Services)
+            "library" -> DeepLink.OpenLibrary()
+            "calendar" -> DeepLink.OpenLibrary(COMING)
+            "arriving" -> DeepLink.OpenLibrary("On the way")
+            "shows" -> DeepLink.OpenLibrary(Kind.Sonarr.many)
+            "movies" -> DeepLink.OpenLibrary(Kind.Radarr.many)
+            "services", "settings" -> DeepLink.OpenTab(Tab.Settings)
             else -> null
         }
         1 -> {

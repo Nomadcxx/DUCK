@@ -561,7 +561,7 @@ fun AudiobooksFeed(m: DuckModel) {
 
             if (trending.isNotEmpty()) {
                 item("trending") {
-                    BookShelfHeader("Trending now") {
+                    ShelfHeader("Trending now") {
                         m.open(Place.AbookTrendingBrowse("Trending now", topRated = false))
                     }
                     LazyRow(
@@ -577,7 +577,7 @@ fun AudiobooksFeed(m: DuckModel) {
 
             if (latest.isNotEmpty()) {
                 item("latest") {
-                    BookShelfHeader("Just dropped") {
+                    ShelfHeader("Just dropped") {
                         m.open(Place.AbookBoardBrowse(null))
                     }
                     LazyRow(
@@ -595,7 +595,7 @@ fun AudiobooksFeed(m: DuckModel) {
 
             if (topRated.isNotEmpty()) {
                 item("topRated") {
-                    BookShelfHeader("Top rated on Audible") {
+                    ShelfHeader("Top rated on Audible") {
                         m.open(Place.AbookTrendingBrowse("Top rated on Audible", topRated = true))
                     }
                     LazyRow(
@@ -614,7 +614,7 @@ fun AudiobooksFeed(m: DuckModel) {
                 if (boardItems.isNotEmpty()) {
                     item("board:${board.name}") {
                         LaunchedEffect(boardItems.size) { m.hydrateAbookArt(boardItems, limit = 15) }
-                        BookShelfHeader(board.label) {
+                        ShelfHeader(board.label) {
                             m.open(Place.AbookBoardBrowse(board))
                         }
                         LazyRow(
@@ -706,8 +706,9 @@ private fun BooksErrorBanner(err: String, onRetry: () -> Unit) {
     }
 }
 
+/** A row's name, which opens all of it. */
 @Composable
-private fun BookShelfHeader(title: String, onShowAll: () -> Unit) {
+fun ShelfHeader(title: String, onShowAll: () -> Unit) {
     val p = LocalPalette.current
     Row(
         Modifier.fillMaxWidth().padding(top = 8.dp)
@@ -725,6 +726,7 @@ private fun BookShelfHeader(title: String, onShowAll: () -> Unit) {
 @Composable
 private fun BookStage(m: DuckModel, entries: List<AbookEntry>) {
     val pages = rememberPagerState { entries.size }
+    Lights(entries.getOrNull(pages.currentPage)?.let { m.coverFor(it) }.orEmpty())
     val wide = LocalWindowInfo.current.containerDpSize.width >= 600.dp
     HorizontalPager(
         pages,
@@ -759,6 +761,7 @@ private fun BookStage(m: DuckModel, entries: List<AbookEntry>) {
 @Composable
 private fun TrendingBookStage(m: DuckModel, books: List<TrendingBook>) {
     val pages = rememberPagerState { books.size }
+    Lights(books.getOrNull(pages.currentPage)?.coverUrl.orEmpty())
     val wide = LocalWindowInfo.current.containerDpSize.width >= 600.dp
     HorizontalPager(
         pages,
@@ -1380,8 +1383,8 @@ fun AudiobookPage(m: DuckModel, initial: AbookEntry, toUsenet: () -> Unit, toSer
                     Arrangement.spacedBy(12.dp),
                 ) {
                     if (!m.has(Kind.NZBduck)) {
-                        Text("Connect NZBduck in Services to unlock and download audiobooks.", color = p.badText, style = Type.body)
-                        Pill("Open Services", Modifier.fillMaxWidth(), main = true, onClick = toServices)
+                        Text("Connect NZBduck in Settings to unlock and download audiobooks.", color = p.badText, style = Type.body)
+                        Pill("Open Settings", Modifier.fillMaxWidth(), main = true, onClick = toServices)
                     } else {
                         Text("NZBduck category", Modifier.semantics { heading() }, p.text, style = Type.section)
                         Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(), Arrangement.spacedBy(8.dp)) {

@@ -8,16 +8,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.BitmapShader
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.RectF
-import android.graphics.Shader
 import android.os.TransactionTooLargeException
 import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
-import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import kotlinx.coroutines.CoroutineScope
@@ -251,12 +245,28 @@ private fun broadcastIntent(context: Context, code: Int, target: Class<*>, actio
     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
 )
 
+/** The most the glass can be seen through, so there is always something behind the words. */
+const val MAX_CLEAR = 80
+
+/** Android gives widgets no blur, so the glass is a tint the wallpaper shows through. */
+private fun RemoteViews.glass(context: Context) =
+    setInt(R.id.glass, "setImageAlpha", 255 * (100 - Store(context).widgets.clear.coerceIn(0, MAX_CLEAR)) / 100)
+
+/** Keeps the icon that stands in for a poster small, where a picture would fill the space. Sizes in dp. */
+private fun RemoteViews.standIn(context: Context, icon: Boolean, side: Int, end: Int) {
+    val dp = if (icon) context.resources.displayMetrics.density else 0f
+    val x = (side * dp).toInt()
+    val y = (end * dp).toInt()
+    setViewPadding(R.id.poster, x, y, x, y)
+}
+
 private fun buildDownloadViews(context: Context, state: DownloadWidgetState): RemoteViews {
     val open = linkIntent(context, 10, state.primaryLink)
     val again = broadcastIntent(context, 11, Widget::class.java, Widget.REFRESH)
     val toggle = broadcastIntent(context, 12, Widget::class.java, Widget.TOGGLE_PAUSE)
 
     val compact = RemoteViews(context.packageName, R.layout.widget).apply {
+        glass(context)
         setTextViewText(R.id.big, state.big)
         setTextViewText(R.id.small, state.small)
         setViewVisibility(R.id.toggle_pause, if (state.canTogglePause) View.VISIBLE else View.GONE)
@@ -267,6 +277,7 @@ private fun buildDownloadViews(context: Context, state: DownloadWidgetState): Re
     }
 
     val expanded = RemoteViews(context.packageName, R.layout.widget_downloads_tall).apply {
+        glass(context)
         setTextViewText(R.id.big, state.big)
         setTextViewText(R.id.small, if (state.extra.isNotEmpty()) state.extra else state.small)
         setViewVisibility(R.id.toggle_pause, if (state.canTogglePause) View.VISIBLE else View.GONE)
@@ -291,7 +302,7 @@ private fun buildDownloadViews(context: Context, state: DownloadWidgetState): Re
                     setTextViewText(R.id.right, row.right)
                     setProgressBar(R.id.progress, 100, row.percent.coerceIn(0, 100), false)
                     setTextViewText(R.id.status, row.status)
-                    setTextColor(R.id.status, context.getColor(if (row.bad) R.color.widget_bad_text else R.color.widget_text2))
+                    setColor(R.id.status, "setTextColor", if (row.bad) R.color.widget_bad_text else R.color.widget_text2)
                     setOnClickFillInIntent(R.id.row, Intent().setData(row.link.toUri()))
                 }
                 items.addItem(index.toLong(), itemView)
@@ -314,6 +325,7 @@ private fun buildUpcomingViews(context: Context, state: UpcomingWidgetState, pos
     val again = broadcastIntent(context, 21, UpcomingWidget::class.java, UpcomingWidget.REFRESH)
 
     val compact = RemoteViews(context.packageName, R.layout.widget_upcoming_compact).apply {
+        glass(context)
         setTextViewText(R.id.big, state.compactTitle)
         setTextViewText(R.id.small, state.compactDetail)
         val lead = state.primaryItem
@@ -325,11 +337,13 @@ private fun buildUpcomingViews(context: Context, state: UpcomingWidgetState, pos
         } else {
             setImageViewResource(R.id.poster, R.drawable.duck)
         }
+        standIn(context, bmp == null && lead != null && state.showPosters, 6, 13)
         setOnClickPendingIntent(R.id.widget, openPrimary)
         setOnClickPendingIntent(R.id.again, again)
     }
 
     val expanded = RemoteViews(context.packageName, R.layout.widget_upcoming).apply {
+        glass(context)
         setTextViewText(R.id.big, state.headline)
         if (state.countLabel.isNotEmpty()) {
             setTextViewText(R.id.count_badge, state.countLabel)
@@ -357,6 +371,7 @@ private fun buildUpcomingViews(context: Context, state: UpcomingWidgetState, pos
                         val bmp = posters[posterKey(row.kind, row.id)]
                         if (bmp != null) setImageViewBitmap(R.id.poster, bmp)
                         else setImageViewResource(R.id.poster, if (row.kind == Kind.Sonarr) R.drawable.ic_widget_tv else R.drawable.ic_widget_film)
+                        standIn(context, bmp == null, 20, 35)
                     } else {
                         setViewVisibility(R.id.poster, View.GONE)
                     }
@@ -374,7 +389,7 @@ private fun buildUpcomingViews(context: Context, state: UpcomingWidgetState, pos
                             else -> R.drawable.widget_pill_today to R.color.widget_usenet_text
                         }
                         setInt(R.id.badge, "setBackgroundResource", bg)
-                        setTextColor(R.id.badge, context.getColor(fg))
+                        setColor(R.id.badge, "setTextColor", fg)
                     } else {
                         setViewVisibility(R.id.badge, View.GONE)
                     }
@@ -473,7 +488,7 @@ fun downloadWidgetState(
     answered: Boolean,
 ): DownloadWidgetState {
     if (!connected) {
-        return DownloadWidgetState("DUCK", "Connect a downloader", emptyText = "Connect NZBduck or qBittorrent in Services")
+        return DownloadWidgetState("DUCK", "Connect a downloader", emptyText = "Connect NZBduck or qBittorrent in Settings")
     }
     if (!answered) {
         return DownloadWidgetState("No answer", "Tap to try again", emptyText = "Could not reach your downloader")
@@ -582,9 +597,9 @@ fun upcomingSummary(
         return UpcomingWidgetState(
             headline = scope,
             compactTitle = scope,
-            compactDetail = "$who in Services",
+            compactDetail = "$who in Settings",
             countLabel = "",
-            emptyText = "$who in Services to see upcoming releases",
+            emptyText = "$who in Settings to see upcoming releases",
             showPosters = false,
         )
     }
@@ -715,9 +730,9 @@ private fun widgetDayLabel(d: LocalDate, today: LocalDate): String = when (d) {
 private fun posterKey(kind: Kind, id: Long) = "${kind.name}:$id"
 
 private const val MAX_UPCOMING_ROWS = 20
-private const val MAX_POSTERS = 14
-private const val POSTER_W = 64
-private const val POSTER_H = 96
+private const val MAX_POSTERS = MAX_UPCOMING_ROWS
+private const val POSTER_W = 164
+private const val POSTER_H = 246
 private const val POSTER_CACHE_MS = 24L * 60 * 60 * 1000
 private const val POSTER_MAX_BYTES = 2L * 1024 * 1024
 
@@ -734,18 +749,17 @@ private suspend fun loadWidgetPosters(
     coroutineScope {
         val dir = File(context.cacheDir, "widget_posters").apply { mkdirs() }
         prunePosterCache(dir)
-        val cardBg = context.getColor(R.color.widget_card)
         rows.map { row ->
             async(Dispatchers.IO) {
                 val key = posterKey(row.kind, row.id)
-                val bmp = fetchRoundedPoster(dir, apis[row.kind], row.id, cardBg)
+                val bmp = fetchPoster(dir, apis[row.kind], row.id)
                 if (bmp != null) key to bmp else null
             }
         }.awaitAll().filterNotNull().toMap()
     }
 }.orEmpty()
 
-private suspend fun fetchRoundedPoster(dir: File, api: Api?, id: Long, cardBg: Int): Bitmap? {
+private suspend fun fetchPoster(dir: File, api: Api?, id: Long): Bitmap? {
     if (api == null) return null
     val cacheKey = sha256Hex("${api.kind.name}:${api.hostKey}:$id")
     val file = File(dir, "$cacheKey.img")
@@ -769,10 +783,10 @@ private suspend fun fetchRoundedPoster(dir: File, api: Api?, id: Long, cardBg: I
             downloaded
         } else null
     } ?: return null
-    return decodeRoundedPoster(bytes, cardBg)
+    return decodePoster(bytes)
 }
 
-private fun decodeRoundedPoster(bytes: ByteArray, cardBg: Int): Bitmap? {
+private fun decodePoster(bytes: ByteArray): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -787,18 +801,8 @@ private fun decodeRoundedPoster(bytes: ByteArray, cardBg: Int): Bitmap? {
             inPreferredConfig = Bitmap.Config.RGB_565
         },
     ) ?: return null
-    val scaled = raw.scale(POSTER_W, POSTER_H)
-    if (scaled !== raw) raw.recycle()
-    // RGB_565 halves Binder IPC memory; filling with cardBg blends rounded corners cleanly.
-    val out = createBitmap(POSTER_W, POSTER_H, Bitmap.Config.RGB_565)
-    val canvas = Canvas(out)
-    canvas.drawColor(cardBg)
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-    }
-    canvas.drawRoundRect(RectF(0f, 0f, POSTER_W.toFloat(), POSTER_H.toFloat()), 10f, 10f, paint)
-    scaled.recycle()
-    return out
+    // RGB_565 halves what is sent to the launcher. The layout rounds the corners, so the glass shows around them.
+    return raw.scale(POSTER_W, POSTER_H).also { if (it !== raw) raw.recycle() }
 }
 
 private fun prunePosterCache(dir: File) {

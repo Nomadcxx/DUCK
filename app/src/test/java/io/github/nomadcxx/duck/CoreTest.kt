@@ -504,6 +504,16 @@ class CoreTest {
         assertEquals("Usenet", normalizeTabName(legacy.firstTab))
         assertEquals("Usenet", normalizeTabName("Activity"))
         assertEquals("Torrents", normalizeTabName("Torrents"))
+        // Every tab an older build could have saved still leads somewhere.
+        listOf("Home", "Usenet", "Torrents", "Library", "Services").forEach { Tab.valueOf(normalizeTabName(it)) }
+        assertEquals(
+            listOf("Settings", "Home", "Usenet", "Torrents"),
+            Tab.entries.map { it.name }.orderedBy(listOf("Services", "Library", "Home").map(::normalizeTabName)),
+        )
+        assertEquals(listOf("Genres", "Banner", LIBRARY, "Space"), listOf("Genres", "Banner", "Space").withLibrary())
+        assertEquals(listOf(LIBRARY, "Space"), listOf("Space").withLibrary())
+        assertEquals(listOf("Space", LIBRARY), listOf("Space", LIBRARY).withLibrary())
+        assertEquals(emptyList<String>(), emptyList<String>().withLibrary())
         assertTrue(legacy.archived.isEmpty())
     }
 
@@ -648,12 +658,13 @@ class CoreTest {
         assertEquals(DeepLink.OpenTab(Tab.Usenet, usenetSection = USENET_QUEUE), parseDeepLink("duck://usenet"))
         assertEquals(DeepLink.OpenTab(Tab.Usenet, usenetSection = USENET_HISTORY), parseDeepLink("duck://activity"))
         assertEquals(DeepLink.OpenTab(Tab.Torrents), parseDeepLink("duck://torrents"))
-        assertEquals(DeepLink.OpenTab(Tab.Library), parseDeepLink("duck://library"))
-        assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = COMING), parseDeepLink("duck://calendar"))
-        assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = "On the way"), parseDeepLink("duck://arriving"))
-        assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Sonarr.many), parseDeepLink("duck://shows"))
-        assertEquals(DeepLink.OpenTab(Tab.Library, libraryTab = Kind.Radarr.many), parseDeepLink("duck://movies"))
-        assertEquals(DeepLink.OpenTab(Tab.Services), parseDeepLink("duck://services"))
+        assertEquals(DeepLink.OpenLibrary(), parseDeepLink("duck://library"))
+        assertEquals(DeepLink.OpenLibrary(COMING), parseDeepLink("duck://calendar"))
+        assertEquals(DeepLink.OpenLibrary("On the way"), parseDeepLink("duck://arriving"))
+        assertEquals(DeepLink.OpenLibrary(Kind.Sonarr.many), parseDeepLink("duck://shows"))
+        assertEquals(DeepLink.OpenLibrary(Kind.Radarr.many), parseDeepLink("duck://movies"))
+        assertEquals(DeepLink.OpenTab(Tab.Settings), parseDeepLink("duck://services"))
+        assertEquals(DeepLink.OpenTab(Tab.Settings), parseDeepLink("duck://settings"))
         assertEquals(DeepLink.OpenTitle(Kind.Sonarr, 4), parseDeepLink("duck://sonarr/4"))
         assertEquals(DeepLink.OpenTitle(Kind.Radarr, 42), parseDeepLink("duck://radarr/42"))
         assertEquals(DeepLink.OpenAdd(Kind.Sonarr), parseDeepLink("duck://add/show"))

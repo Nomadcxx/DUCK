@@ -47,10 +47,15 @@ fun DuckModel.homeRows(): List<String> {
     val lists = tmdb?.shelves(LocalDate.now())?.map { it.first }
         ?: listOf("Trending movies", "New shows", "Popular movies", "Popular on TV this week")
     val tmdbRows = if (tmdb != null) listOf("Streaming on", "Genres") else emptyList()
-    val defaults = listOf("Banner") + tmdbRows + listOf("Coming up", "Just added") +
+    val defaults = listOf("Banner", LIBRARY) + tmdbRows + listOf("Coming up", "Just added") +
         lists + RECOMMENDED + home.shelves.map { it.name } + listOf("Status", "Server health", "Space")
-    return defaults.orderedBy(layout.rows)
+    return defaults.orderedBy(layout.rows.withLibrary())
 }
+
+const val LIBRARY = "Your library"
+
+/** An order saved before this row existed gets it near the top, not at the very end. */
+fun List<String>.withLibrary() = if (isEmpty() || LIBRARY in this) this else toMutableList().apply { add(indexOf("Banner") + 1, LIBRARY) }
 
 @Composable
 private fun HomeFilterBar(kind: Kind?, books: Boolean, hasBooks: Boolean, choose: (Kind?) -> Unit, chooseBooks: () -> Unit) {
@@ -92,6 +97,9 @@ fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> U
     val menu = load(source, kind) { if (kind == null) null else source?.let { it.genres(kind) to it.providers(kind) } }
     val width = if (m.layout.compact) 88.dp else WIDE
     val height = width * 1.5f
+    val kinds = listOf(Kind.Radarr, Kind.Sonarr).filter { m.has(it) && (kind == null || it == kind) }
+    val titles = kinds.map { it to m.library[it].orEmpty() }
+    val newest = remember(titles) { titles.flatMap { (k, all) -> all.map { k to it } }.sortedByDescending { it.second.added }.take(15) }
     Pull({ m.readHome(again = true)?.join() }) { LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item("about") {
             HomeFilterBar(kind, books = false, hasBooks = hasBooks, choose = choose, chooseBooks = chooseBooks)
@@ -104,6 +112,13 @@ fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> U
         if (menu.problem != null) item("menuError") { Waiting(menu, "") }
         for (name in m.homeRows() - m.hidden) when (name) {
             "Banner" -> if (top.isNotEmpty()) item(name) { Box(Modifier.padding(top = 4.dp, bottom = 8.dp)) { Stage(m, top) } }
+            LIBRARY -> if (newest.isNotEmpty()) item(name) {
+                ShelfHeader(name) { m.open(Place.Library(kind?.many.orEmpty())) }
+                Strip(newest, key = { "${it.first}:${it.second.id}" }) { (k, t) ->
+                    val place = Place.OfTitle(k, t.id)
+                    Card(t.title, t.says(k), { m.open(place) }, width) { Cover(m, place, k.tile, width, height) }
+                }
+            }
             "Streaming on" -> if (source != null && kind != null) menu.value?.second?.let { providers ->
                 item(name) {
                     Section(name)
@@ -135,14 +150,11 @@ fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> U
                 item(name) { HomeStatusSection(m, toTab) }
             }
             "Server health" -> if (kind == null) {
-                item(name) { HomeHealthSection(m) { toTab(Tab.Services) } }
+                item(name) { HomeHealthSection(m) { toTab(Tab.Settings) } }
             }
             "Space" -> if (kind == null && h.disks.isNotEmpty()) item(name) { Space(h.disks) }
             else -> shelves[name]?.let { s -> item(name) {
-                Row(Modifier.fillMaxWidth().padding(top = 8.dp).clickable(onClickLabel = "Show all", role = Role.Button) { m.open(Place.Browse(name, s.kind, s.path)) }.heightIn(min = 48.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(name, Modifier.weight(1f).semantics { heading() }, p.text, style = Type.section)
-                    Text("Show all", color = p.text2, style = Type.small)
-                }
+                ShelfHeader(name) { m.open(Place.Browse(name, s.kind, s.path)) }
                 Strip(s.picks.take(15), key = { "${it.kind}:${it.tmdb}:${it.tvdb}:${it.title}" }) { x -> PickCard(m, x, width) }
             } }
         }
@@ -152,7 +164,7 @@ fun Home(m: DuckModel, kind: Kind?, books: Boolean = false, choose: (Kind?) -> U
             Column(Modifier.padding(16.dp, 14.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp), Arrangement.spacedBy(12.dp)) {
                 Text(listOf(Kind.Sonarr, Kind.Radarr).filter { !m.has(it) }.joinToString(" and ") { it.label }.let { "Connect $it" }, color = p.text, style = Type.title)
                 Text("Then you can add what you find here, and see what is coming up and what just arrived.", color = p.text2, style = Type.body)
-                Pill("Open Services", main = true) { toTab(Tab.Services) }
+                Pill("Open Settings", main = true) { toTab(Tab.Settings) }
             }
         }
         if (h.shelves.isNotEmpty() || coming.isNotEmpty() || added.isNotEmpty() || h.disks.isNotEmpty()) {
@@ -178,7 +190,7 @@ private fun HealthCard(issues: List<Pair<String, String>>, open: () -> Unit) {
     Section("Server health")
     Row(
         Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.low)
-            .clickable(onClickLabel = "Open Services", role = Role.Button, onClick = open)
+            .clickable(onClickLabel = "Open Settings", role = Role.Button, onClick = open)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         Arrangement.spacedBy(12.dp),
         Alignment.CenterVertically,
@@ -335,6 +347,7 @@ fun PickGrid(m: DuckModel, picks: List<Pick>) = LazyVerticalGrid(GridCells.Adapt
 @Composable
 private fun Stage(m: DuckModel, picks: List<Pick>) {
     val pages = androidx.compose.foundation.pager.rememberPagerState { picks.size }
+    Lights(picks.getOrNull(pages.currentPage)?.backdrop.orEmpty())
     androidx.compose.foundation.pager.HorizontalPager(pages, contentPadding = PaddingValues(horizontal = 16.dp), pageSpacing = 10.dp,
         // Two or more side by side where one would fill the screen.
         pageSize = if (LocalWindowInfo.current.containerDpSize.width < 600.dp) androidx.compose.foundation.pager.PageSize.Fill else androidx.compose.foundation.pager.PageSize.Fixed(300.dp)) { n ->
@@ -439,7 +452,7 @@ fun PreviewPage(m: DuckModel, x: Pick) {
         }
         when {
             mine != null -> Pill("Open in your library", Modifier.fillMaxWidth(), main = true) { m.open(Place.OfTitle(x.kind, mine.id)) }
-            !m.has(x.kind) -> Text("Connect ${x.kind.label} in Services to add this.", color = p.badText, style = Type.title)
+            !m.has(x.kind) -> Text("Connect ${x.kind.label} in Settings to add this.", color = p.badText, style = Type.title)
             else -> Pill(if (looking) "Looking it up" else if (x.owned) "Open in your library" else "Add to ${x.kind.label}", Modifier.fillMaxWidth(), main = true, enabled = !looking) {
                 looking = true
             }

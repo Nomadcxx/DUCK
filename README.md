@@ -14,20 +14,21 @@
 </div>
 
 <p align="center">
-  <img src="docs/showcase.webp" width="320" alt="A tour of DUCK: browsing Home, opening a movie, picking a release, watching it join the Usenet queue, checking a torrent and looking at the month calendar">
+  <img src="docs/showcase.webp" width="320" alt="A tour of DUCK: browsing Home and the library, opening a movie, picking a release, watching it join the Usenet queue, checking a torrent, the Add list and the home screen widgets">
 </p>
 
 <p align="center"><sub>Find a movie, pick a release and watch it arrive. The tour uses made-up titles and sample servers.</sub></p>
 
 <details>
-<summary><strong>Screenshots</strong> · RubberDuck Daylight theme, Month calendar and Add to Radarr</summary>
+<summary><strong>Screenshots</strong> · RubberDuck Daylight theme, Month calendar, Add and widgets</summary>
 
-#### RubberDuck Daylight, Month calendar & Add sheet
+#### RubberDuck Daylight, Month calendar, Add & widgets
 
 <p align="center">
-  <img src="docs/screenshots/home-light.png" width="30%" alt="Home in RubberDuck Daylight light theme">
-  <img src="docs/screenshots/calendar.png" width="30%" alt="Library Coming up month calendar with show and movie markers">
-  <img src="docs/screenshots/add.png" width="30%" alt="Radarr add form with quality profile, root folder, monitoring and tags">
+  <img src="docs/screenshots/home-light.png" width="24%" alt="Home in RubberDuck Daylight light theme">
+  <img src="docs/screenshots/calendar.png" width="24%" alt="Month calendar with show and movie markers">
+  <img src="docs/screenshots/add.png" width="24%" alt="The Add list: movie, show, NZB or torrent">
+  <img src="docs/screenshots/widgets.png" width="24%" alt="See-through Coming up and Downloads widgets on a home screen">
 </p>
 
 </details>
@@ -38,10 +39,10 @@
 | --- | --- | --- |
 | **[NZBduck](https://github.com/Nomadcxx/NZBduck)** | **Usenet** | Dedicated Queue & History views, live speed sparkline, timed pause (presets or custom duration), queue reordering, password prompts, warnings and local-only history archiving without deleting from NZBduck. |
 | **qBittorrent** | **Torrents** | Dedicated tab with download/upload speeds, alternative speed limits toggle, state filters (`Downloading`, `Seeding`, `Finished`, `Paused`, `Broken`), category & tag pills, sorting, multi-select batch actions, torrent history, and a page for each torrent with its files, trackers and peers. |
-| **Sonarr** | **Home**, **Library** | Add shows by title or `tvdb:ID`, browse your library, view **Coming up** as a list or month calendar, review **On the way**, **Wanted** and **History**, toggle monitoring, pick releases manually and run manual imports. |
-| **Radarr** | **Home**, **Library** | Add movies by title or `tmdb:ID`, pick quality profiles, root folders, availability and tags, browse **Collections**, **Coming up**, **Wanted** and **History**, pick releases and import files by hand. |
-| **abook.link** | **Home → Books**, **Services** | Native zero-daemon audiobook browser across all 9 major release boards, catalogue search, cover/narrator/format/duration details, one-tap unlock and automatic NZB resolution (`NZBKing` → `NZBIndex` → `EasyNews` → `Binsearch`) straight into NZBduck with the archive password and category (`audio`). |
-| **Plex2Jellyfin** | **Services** | Inspect daemon status, deferred files, housekeeping tasks and file traces directly from DUCK. |
+| **Sonarr** | **Home → Your library** | Add shows by title or `tvdb:ID`, browse your library, view **Coming up** as a list or month calendar, review **On the way**, **Wanted** and **History**, toggle monitoring, pick releases manually and run manual imports. |
+| **Radarr** | **Home → Your library** | Add movies by title or `tmdb:ID`, pick quality profiles, root folders, availability and tags, browse **Collections**, **Coming up**, **Wanted** and **History**, pick releases and import files by hand. |
+| **abook.link** | **Home → Books**, **Settings** | Native zero-daemon audiobook browser across all 9 major release boards, catalogue search, cover/narrator/format/duration details, one-tap unlock and automatic NZB resolution (`NZBKing` → `NZBIndex` → `EasyNews` → `Binsearch`) straight into NZBduck with the archive password and category (`audio`). |
+| **Plex2Jellyfin** | **Settings** | Inspect daemon status, deferred files, housekeeping tasks and file traces directly from DUCK. |
 
 ```mermaid
 flowchart LR
@@ -58,22 +59,22 @@ flowchart LR
 ## Highlights
 
 - **Content-first Home & Discovery**: Switch between **For you**, **Movies**, **Shows** and (when configured) **Books** to browse the trending carousel, **Coming up**, **Just added**, recommendations and audiobook release boards. Works out of the box with Radarr and TVmaze, or add a free TMDB key in **Services** for genres, streaming providers, cast and similar titles. Open **Customise Home** to reorder or hide rows or enable compact posters.
-- **Native Audiobooks (`abook.link`)**: Enter a `"Look up and unlock"` `abook.link` developer key under **Services → Audiobooks** — no companion daemon needed. Browse trending and newly released books with covers and ratings, latest releases across `Sci-Fi`, `Fiction`, `History`, `Action & Adventure`, `Lectures`, `Science`, `Post-Apocalyptic`, `Politics` and `Philosophy`, search across boards, inspect full metadata, and unlock straight into NZBduck via NZBIndex and Binsearch out of the box (plus optional NZBKing and EasyNews logins for deeper retention).
-- **Five first-class tabs**: `Home`, `Usenet`, `Torrents`, `Library` and `Services` — no side drawer. Open **Services → Navigation** to reorder tabs, choose your starting tab or toggle horizontal swipe navigation.
+- **Native Audiobooks (`abook.link`)**: Enter a `"Look up and unlock"` `abook.link` developer key under **Settings → Audiobooks** — no companion daemon needed. Browse trending and newly released books with covers and ratings, latest releases across `Sci-Fi`, `Fiction`, `History`, `Action & Adventure`, `Lectures`, `Science`, `Post-Apocalyptic`, `Politics` and `Philosophy`, search across boards, inspect full metadata, and unlock straight into NZBduck via NZBIndex and Binsearch out of the box (plus optional NZBKing and EasyNews logins for deeper retention).
+- **Covers first**: No top bar. `Home`, `Usenet`, `Torrents` and `Settings` sit either side of one **Add** button for movies, shows, audiobooks, NZBs and torrents. Your library opens from its row on Home. Open **Settings → Navigation** to reorder tabs, choose your starting tab or toggle horizontal swipe navigation.
 - **Share & offline outbox**: Share `.nzb` files, `.torrent` files, links or magnets directly to DUCK. If a downloader is unreachable, DUCK queues them safely in an offline outbox until it answers again.
 - **Thoughtful library controls**: Search for missing episodes one show at a time (never flooding indexers), pick individual releases sorted by custom format score or rejection count, and handle manual imports without leaving your phone.
 - **Obsidian & Daylight themes**: Matches NZBduck's DarkDuck Obsidian and RubberDuck Daylight palettes, including the top pipeline colour hairline that animates only while transfers are active.
 
 ## Home screen widgets, alerts & deep links
 
-Open **Services → Widgets** to pin and configure two resizable Android home screen widgets:
+Open **Settings → Widgets** to pin and configure two resizable Android home screen widgets:
 
 - **DUCK downloads**: Live download speed, direct pause/resume toggle and a scrollable active queue list with Usenet/Torrent colour bars, progress indicators and tap-to-open rows.
 - **DUCK coming up**: Scrollable poster list covering the next 7, 14 or 30 days of shows, movies or both — with episode codes, local air times, status badges (`On disk`, `Missing`, `Today`) and per-row tap-to-open straight into the show or movie page.
 
 Both widgets respect **Lock DUCK** automatically, redacting titles and hiding posters while locked.
 
-Open **Services → Notifications** for opt-in background checks via Android's `JobScheduler` (every 15, 30 or 60 minutes) for finished downloads, failures, password prompts and Sonarr/Radarr import issues. Lock screen notifications never reveal titles. For instant server push notifications, continue using ntfy in NZBduck.
+Open **Settings → Notifications** for opt-in background checks via Android's `JobScheduler` (every 15, 30 or 60 minutes) for finished downloads, failures, password prompts and Sonarr/Radarr import issues. Lock screen notifications never reveal titles. For instant server push notifications, continue using ntfy in NZBduck.
 
 <details>
 <summary><strong>Supported read-only <code>duck://</code> deep links</strong></summary>
@@ -84,11 +85,11 @@ Open **Services → Notifications** for opt-in background checks via Android's `
 | `duck://audiobooks` / `duck://books` | Home → Books (`abook.link` boards) |
 | `duck://usenet` / `duck://now` | Usenet queue (NZBduck) |
 | `duck://torrents` | Torrents workspace (qBittorrent) |
-| `duck://library` | Library tab |
+| `duck://library` | Library |
 | `duck://calendar` | Library → Coming up |
 | `duck://shows` / `duck://movies` | Library → Shows or Movies |
 | `duck://activity` | Usenet → History |
-| `duck://services` | Services & settings |
+| `duck://settings` / `duck://services` | Settings |
 | `duck://sonarr/<id>` / `duck://radarr/<id>` | Open a specific show or movie |
 | `duck://add/show` / `duck://add/movie` | Open the Sonarr or Radarr add screen |
 

@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.nomadcxx.duck"
         minSdk = 33
         targetSdk = 37
-        versionCode = 6
-        versionName = "0.4.2"
+        versionCode = 7
+        versionName = "0.5.0"
         // -PtestApp builds a second app beside the real one, for trying things on throwaway servers.
         if (project.hasProperty("testApp")) applicationIdSuffix = ".test"
     }

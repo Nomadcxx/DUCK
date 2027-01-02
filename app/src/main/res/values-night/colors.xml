@@ -1,9 +1,9 @@
 <resources>
     <color name="widget_back">#171A21</color>
-    <color name="widget_card">#202530</color>
-    <color name="widget_line">#1AE2E8F0</color>
-    <color name="widget_text">#F1F4F9</color>
-    <color name="widget_text2">#A5B0C1</color>
+    <color name="widget_card">#4D0A0C10</color>
+    <color name="widget_line">#40E2E8F0</color>
+    <color name="widget_text">#FFFFFF</color>
+    <color name="widget_text2">#F6F8FC</color>
     <color name="widget_sonarr">#67D1FF</color>
     <color name="widget_radarr">#C4B5FD</color>
     <color name="widget_usenet">#F97316</color>

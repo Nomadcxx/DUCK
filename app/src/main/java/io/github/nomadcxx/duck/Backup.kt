@@ -41,6 +41,8 @@ data class WidgetPrefs(
     val upcomingTitles: Boolean = true,
     val upcomingPosters: Boolean = true,
     val downloadDetails: Boolean = true,
+    /** How see-through the glass is, in percent. */
+    val clear: Int = 40,
 )
 
 /** Missing or new sections keep their default order. Ignore stale and repeated names from backups. */

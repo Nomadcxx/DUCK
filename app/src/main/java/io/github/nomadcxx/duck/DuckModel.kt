@@ -66,6 +66,7 @@ sealed interface Place {
     data class OfTorrent(val hash: String) : Place
     data class OfCollection(val id: Long) : Place
     data class Import(val kind: Kind, val item: ArrQueueItem) : Place
+    class Library(section: String = "") : Place { var section by mutableStateOf(section) }
     data object Order : Place
     data object Torrents : Place
     data object Plex : Place
@@ -500,7 +501,7 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun loadAbookBoard(board: AbookBoard, more: Boolean = false): List<AbookEntry> {
-        val client = abookClient ?: throw Unreachable("Connect abook.link in Services first.")
+        val client = abookClient ?: throw Unreachable("Connect abook.link in Settings first.")
         val cursor = if (more) abookCursors[board].orEmpty() else ""
         val page = client.latest(board, cursor)
         if (abookClient !== client) return abookBoards[board].orEmpty()
@@ -515,11 +516,11 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun searchAbooks(query: String): List<AbookEntry> =
-        (abookClient ?: throw Unreachable("Connect abook.link in Services first.")).search(query)
+        (abookClient ?: throw Unreachable("Connect abook.link in Settings first.")).search(query)
 
     suspend fun loadAbookDetails(entry: AbookEntry): AbookEntry {
         abookDetails[entry.id]?.let { return it }
-        val client = abookClient ?: throw Unreachable("Connect abook.link in Services first.")
+        val client = abookClient ?: throw Unreachable("Connect abook.link in Settings first.")
         val full = client.details(entry)
         if (abookClient === client) {
             abookDetails[entry.id] = full
@@ -543,12 +544,12 @@ class DuckModel(app: Application) : AndroidViewModel(app) {
         val client = abookClient
         val resolver = nzbResolver
         if (client == null || resolver == null) {
-            abookGrabs[entry.id] = AbookGrabState(problem = "Connect abook.link in Services first.")
+            abookGrabs[entry.id] = AbookGrabState(problem = "Connect abook.link in Settings first.")
             return
         }
         val nzbApi = api(Kind.NZBduck)
         if (nzbApi == null) {
-            abookGrabs[entry.id] = AbookGrabState(problem = "Connect NZBduck in Services to download audiobooks.")
+            abookGrabs[entry.id] = AbookGrabState(problem = "Connect NZBduck in Settings to download audiobooks.")
             return
         }
 

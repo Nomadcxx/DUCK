@@ -27,35 +27,42 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 val Kind.many get() = if (this == Kind.Sonarr) "Shows" else "Movies"
+val Kind.other get() = if (this == Kind.Sonarr) Kind.Radarr else Kind.Sonarr
 val Kind.one get() = if (this == Kind.Sonarr) "show" else "movie"
 /** Picks the right stand-in picture. */
 val Kind.tile get() = if (this == Kind.Sonarr) "tv" else "movies"
 const val COMING = "Coming up"
 
 @Composable
-fun Library(m: DuckModel, kinds: List<Kind>, selected: String, choose: (String) -> Unit, connect: (Kind) -> Unit, show: (Over) -> Unit) {
+fun Library(m: DuckModel, page: Place.Library, kinds: List<Kind>, connect: (Kind) -> Unit, show: (Over) -> Unit) {
     val p = LocalPalette.current
     if (kinds.isEmpty()) {
+        PageTop(m, "Library")
         Empty("No library connected", "Connect Sonarr for shows or Radarr for movies.")
         Row(Modifier.padding(horizontal = 32.dp), Arrangement.spacedBy(8.dp)) { listOf(Kind.Sonarr, Kind.Radarr).forEach { k -> Pill(k.label, Modifier.weight(1f), main = true) { connect(k) } } }
         return
     }
     val pages = listOf(COMING, "On the way", "Wanted", "History") + if (Kind.Radarr in kinds) listOf("Collections") else emptyList()
     val tabs = kinds.map { it.many } + pages
-    val tab = selected.takeIf { it in tabs } ?: tabs.first()
+    val tab = page.section.takeIf { it in tabs } ?: tabs.first()
     val kind = kinds.find { it.many == tab }
-    Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 2.dp), Arrangement.spacedBy(8.dp)) {
-        tabs.forEach { t -> Chip(t, t == tab, slim = true) { choose(t) } }
+    // Back shares the row, so the covers start as high as they can.
+    Row(Modifier.padding(start = 4.dp, top = 4.dp).semantics { paneTitle = "Library" }, verticalAlignment = Alignment.CenterVertically) {
+        Square(Icons.back, "Back", plain = true, size = 40.dp) { m.back() }
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup().padding(start = 4.dp, end = 16.dp), Arrangement.spacedBy(8.dp)) {
+            tabs.forEach { t -> Chip(t, t == tab, slim = true) { page.section = t } }
+        }
     }
     if (kind == null) { when (tab) { "Wanted" -> Wanted(m, kinds); "On the way" -> Arriving(m, kinds, show); "History" -> LibraryHistory(m, kinds); "Collections" -> Collections(m); else -> Coming(m, kinds) }; return }
     Offline(m, kind) { connect(kind) }

@@ -27,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -59,6 +60,7 @@ fun Services(m: DuckModel, onEdit: (Kind) -> Unit, show: (Over) -> Unit) {
         onDispose { owner.lifecycle.removeObserver(obs) }
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp, 8.dp), Arrangement.spacedBy(10.dp)) {
+        Group("Services")
         Kind.entries.forEach { k ->
             val link = m.links[k]
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(18.dp, 14.dp), Arrangement.spacedBy(6.dp)) {
@@ -91,6 +93,7 @@ fun Services(m: DuckModel, onEdit: (Kind) -> Unit, show: (Over) -> Unit) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(p.low).padding(12.dp, 4.dp, 12.dp, 18.dp)) {
             Picks("Theme", listOf("system" to "Like the phone", "dark" to "Dark", "light" to "Light"), m.theme) { m.useTheme(it) }
             Spacer(Modifier.height(10.dp))
+            SheetRow(Icons.film, "Library") { m.open(Place.Library()) }
             SheetRow(Icons.home, "Customise Home") { show(Over.HomeRows) }
             SheetRow(Icons.list, "Navigation", normalizeTabName(m.firstTab)) { show(Over.Navigation) }
             SheetRow(Icons.now, "Widgets") { show(Over.Widgets) }
@@ -154,6 +157,15 @@ fun WidgetsSheet(m: DuckModel, close: () -> Unit) {
             )
         }
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        var clear by remember { mutableFloatStateOf(m.widgets.clear.toFloat()) }
+        Row(Modifier.padding(horizontal = 6.dp)) {
+            Text("Glass", Modifier.weight(1f).semantics { heading() }, p.text, style = Type.section)
+            Text("${clear.toInt()}% see-through", color = p.text2, style = Type.small)
+        }
+        Slider(clear, { clear = it }, Modifier.padding(horizontal = 6.dp).semantics { contentDescription = "How see-through the widgets are" }, valueRange = 0f..MAX_CLEAR.toFloat(), steps = MAX_CLEAR / 10 - 1,
+            onValueChangeFinished = { m.useWidgets(m.widgets.copy(clear = clear.toInt())) })
+        Text("On a very bright wallpaper, 20% is easier to read.", Modifier.padding(horizontal = 6.dp), p.text2, style = Type.small)
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
         Text("Downloads widget", Modifier.padding(start = 6.dp, bottom = 4.dp), p.text, style = Type.section)
         Tick("Show active queue items", m.widgets.downloadDetails) {
             feedback = null
@@ -170,7 +182,7 @@ fun WidgetsSheet(m: DuckModel, close: () -> Unit) {
         }
         Spacer(Modifier.height(6.dp))
         Tick("Show titles on home screen", m.widgets.upcomingTitles && !m.lock) { on ->
-            if (m.lock) say("Turn off Lock DUCK in Services to show titles on widgets.", isError = true)
+            if (m.lock) say("Turn off Lock DUCK in Settings to show titles on widgets.", isError = true)
             else {
                 feedback = null
                 m.useWidgets(m.widgets.copy(upcomingTitles = on))
@@ -178,7 +190,7 @@ fun WidgetsSheet(m: DuckModel, close: () -> Unit) {
         }
         Tick("Show posters", m.widgets.upcomingPosters && m.widgets.upcomingTitles && !m.lock) { on ->
             when {
-                m.lock -> say("Turn off Lock DUCK in Services to show posters on widgets.", isError = true)
+                m.lock -> say("Turn off Lock DUCK in Settings to show posters on widgets.", isError = true)
                 !m.widgets.upcomingTitles -> say("Turn on \"Show titles on home screen\" first to show posters.", isError = false)
                 else -> {
                     feedback = null
@@ -514,7 +526,7 @@ fun TorrentsView(m: DuckModel, show: (Over) -> Unit, embedded: Boolean = false, 
                         else add("${all.size} total")
                     }.joinToString(" · "),
                     color = p.text2,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     style = Type.small,
                 )
@@ -526,6 +538,7 @@ fun TorrentsView(m: DuckModel, show: (Over) -> Unit, embedded: Boolean = false, 
                     }
                 }
             }
+            Square(Icons.tune, "Speed and limits") { show(Over.Downloads) }
             if (running.isNotEmpty()) {
                 Square(Icons.pause, "Pause downloading torrents") {
                     m.act(Kind.QBittorrent, "Paused ${count(running.size)}") { torrents("stop", running) }

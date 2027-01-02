@@ -1,10 +1,10 @@
 <resources>
     <color name="duck_gold">#FFD21F</color>
     <color name="widget_back">#FAF8F3</color>
-    <color name="widget_card">#EFEAE0</color>
-    <color name="widget_line">#1A14171C</color>
-    <color name="widget_text">#14171D</color>
-    <color name="widget_text2">#4A5468</color>
+    <color name="widget_card">#66FFFFFF</color>
+    <color name="widget_line">#3814171C</color>
+    <color name="widget_text">#0B0D10</color>
+    <color name="widget_text2">#252C38</color>
     <color name="widget_sonarr">#0284C7</color>
     <color name="widget_radarr">#7C3AED</color>
     <color name="widget_usenet">#EA580C</color>
